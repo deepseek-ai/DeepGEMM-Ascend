@@ -411,6 +411,8 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
     constexpr ub_ptr<uint8_t> ub_nz(1, L0BSizeBytes, ub_fp4.offset(kNumFP4Stages));
     // Large-batch streaming mode (!kLowLatency) keeps 1 NZ slot to reserve UB for early combine reduction
     constexpr uint32_t kNumNZStages = kLowLatency ? 2 : 1;
+    constexpr uint32_t kNZStripeBytes = 256;
+    static_assert(sizeof(vector_uint8_t) == kNZStripeBytes and L0BSizeBytes % kNZStripeBytes == 0);
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_nz.offset(1));
     static_assert(ub_nz.offset(kNumNZStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0, "AIV0 UB overflow");
 
@@ -462,14 +464,23 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
             // Expand FP4 to FP8 NZ at 1/64 scale; weight SFs compensate
             wait<PIPE_MTE2, PIPE_V>(kFP4Full, fp4_stage_idx);
             wait<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
-            vf_cast_fp4_to_fp8_scaled<BLOCK_N * BLOCK_K>(ub_fp4[fp4_stage_idx].ptr(), ub_nz[nz_stage_idx].ptr());
+            // Consecutive 256-byte vectors alternate between NZ slots in the two-stage pipeline.
+            const auto nz_ptr = ub_nz.ptr() + nz_stage_idx * kNZStripeBytes;
+            vf_cast_fp4_to_fp8_scaled<BLOCK_N * BLOCK_K, kNumNZStages>(ub_fp4[fp4_stage_idx].ptr(), nz_ptr);
             notify<PIPE_V, PIPE_MTE2>(kFP4Empty, fp4_stage_idx);
             notify<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
 
             // Publish L1B to AIC
             wait<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
             wait_intra_block<PIPE_MTE3, 0>(kL1BEmpty, l1b_stage_idx);
-            asc_copy_ub2l1(l1b[l1b_stage_idx].template ptr<uint8_t>(), ub_nz[nz_stage_idx].ptr(), BLOCK_K / FRAC_K, BLOCK_N, 0, 0);
+            const auto l1b_ptr = l1b[l1b_stage_idx].template ptr<uint8_t>();
+            if constexpr (kNumNZStages == 1) {
+                asc_copy_ub2l1(l1b_ptr, nz_ptr, BLOCK_K / FRAC_K, BLOCK_N, 0, 0);
+            } else {
+                constexpr uint32_t kStripeBlocks = kNZStripeBytes / kDataBlockBytes;
+                asc_copy_ub2l1(l1b_ptr, nz_ptr, L0BSizeBytes / kNZStripeBytes, kStripeBlocks,
+                               (kNumNZStages - 1) * kStripeBlocks, 0);
+            }
             notify_intra_block<PIPE_MTE3, 0>(kL1BFull, l1b_stage_idx);
             notify<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
             fp4_stage_idx = (fp4_stage_idx + 1) % kNumFP4Stages;
