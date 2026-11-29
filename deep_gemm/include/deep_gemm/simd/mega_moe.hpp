@@ -8,7 +8,7 @@
 namespace deep_gemm::mega_moe {
 
 // Expand FP4 to FP8 divided by 64, preserving element order; weight SFs compensate with +6
-template <uint32_t kNumElements>
+template <uint32_t kNumElements, uint32_t kNumNZStages>
 __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
     constexpr uint32_t kNumPackedBytesPerVector = sizeof(vector_int8_t) / 2;
     constexpr uint32_t kNumVectors = 8;
@@ -23,14 +23,17 @@ __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf_
     auto dst_ptr = dst;
 
     for (uint32_t packed_byte_idx = 0; packed_byte_idx < kNumElements / 2; packed_byte_idx += kNumVectors * kNumPackedBytesPerVector) {
+        vector_int8_t values[kNumVectors];
         #pragma unroll
         for (uint32_t vector_idx = 0; vector_idx < kNumVectors; ++ vector_idx) {
-            vector_int8_t value;
-            asc_loadalign_upsample_postupdate(value, src_ptr, kNumPackedBytesPerVector);
-            asc_shiftleft(value, value, shift_left, mask);
-            asc_shiftright(value, value, shift_right, mask);
-            asc_and(value, value, fp8_mask, mask);
-            asc_storealign_postupdate(dst_ptr, reinterpret_cast<vector_uint8_t&>(value), sizeof(vector_uint8_t), mask);
+            asc_loadalign_upsample_postupdate(values[vector_idx], src_ptr, kNumPackedBytesPerVector);
+            asc_shiftleft(values[vector_idx], values[vector_idx], shift_left, mask);
+            asc_shiftright(values[vector_idx], values[vector_idx], shift_right, mask);
+            asc_and(values[vector_idx], values[vector_idx], fp8_mask, mask);
+        }
+        #pragma unroll
+        for (uint32_t vector_idx = 0; vector_idx < kNumVectors; ++vector_idx) {
+            asc_storealign_postupdate(dst_ptr, reinterpret_cast<vector_uint8_t&>(values[vector_idx]), kNumNZStages * sizeof(vector_uint8_t), mask);
         }
     }
 }
