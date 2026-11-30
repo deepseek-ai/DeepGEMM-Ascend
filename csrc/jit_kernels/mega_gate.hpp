@@ -22,8 +22,10 @@ struct MegaGateArgs {
     mega_gate::layout::GateArgs gate;
     uint32_t num_tokens, num_experts, hidden;
     uint32_t num_topk, num_shared_experts, num_k_splits, num_fixed_rows;
+    uint32_t num_selectable, num_sink;
     bool has_bias, has_image_bias, has_mask, has_fixed_routing;
     bool has_physical_map, has_unmapped_output, has_random_routing;
+    bool identity_score, softmax_weights, sink_join_softmax;
 };
 
 static void launch_mega_gate(const MegaGateArgs& args) {
@@ -57,12 +59,14 @@ static void launch_mega_gate(const MegaGateArgs& args) {
     const mega_gate::layout::UBLayout cached_layout{
         args.num_experts, args.num_shared_experts, num_rows, args.num_k_splits,
         gate.num_duplicate_experts, has_image_bias, has_mask, has_fixed_routing,
-        has_physical_map, has_unmapped_output, has_random_routing, num_vector_bytes, args.num_topk};
+        has_physical_map, has_unmapped_output, has_random_routing, num_vector_bytes, args.num_topk,
+        args.num_selectable, args.num_sink};
     const uint32_t num_cached_duplicates = cached_layout.num_bytes <= UBSizeBytes ? gate.num_duplicate_experts : 0;
     const mega_gate::layout::UBLayout ub_layout{
         args.num_experts, args.num_shared_experts, num_rows, args.num_k_splits,
         num_cached_duplicates, has_image_bias, has_mask, has_fixed_routing,
-        has_physical_map, has_unmapped_output, has_random_routing, num_vector_bytes, args.num_topk};
+        has_physical_map, has_unmapped_output, has_random_routing, num_vector_bytes, args.num_topk,
+        args.num_selectable, args.num_sink};
     const uint64_t num_ubuf_bytes = mega_gate::layout::fix_staging_bytes(
         config.block_m, config.block_n, config.mad_m, mad_n, ub_layout.num_bytes, pipeline);
     DJ_HOST_ASSERT(num_ubuf_bytes <= UBSizeBytes);
@@ -79,7 +83,8 @@ static void __instantiate() {{
         {}, {},
         {}, {}, {},
         {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}>);
+        {}, {}, {},
+        {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -90,7 +95,8 @@ static void __instantiate() {{
         config.l2_ctrl_a, config.l2_ctrl_b,
         args.num_topk, args.num_shared_experts, num_cached_duplicates,
         has_bias, has_image_bias, has_mask, has_fixed_routing,
-        has_physical_map, has_unmapped_output, has_random_routing, num_rows, args.num_k_splits, pipeline);
+        has_physical_map, has_unmapped_output, has_random_routing, num_rows, args.num_k_splits, pipeline,
+        args.num_selectable, args.num_sink, args.identity_score, args.softmax_weights, args.sink_join_softmax);
     // Bisheng 15 VF-call loop specialization allocates a stack for the single-row gate.
     const deep_jit::Ascend::CompilerOptions compiler_options{
         .extra_bisheng_flags = {"-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false"}};

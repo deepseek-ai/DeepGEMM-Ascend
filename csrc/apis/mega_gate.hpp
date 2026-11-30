@@ -20,7 +20,8 @@ namespace py = pybind11;
 static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     const torch::Tensor& x, const torch::Tensor& weight, uint32_t num_topk,
     bool use_shared_as_routed, uint32_t num_shared_experts, float routed_scaling_factor, int ep_rank,
-    const std::string& scoring_func, const std::optional<torch::Tensor>& mask,
+    const std::string& scoring_func, uint32_t num_experts, uint32_t num_sink, const std::string& weight_mode,
+    bool sink_join_softmax, const std::optional<torch::Tensor>& mask,
     const std::optional<torch::Tensor>& bias, const std::optional<torch::Tensor>& image_bias,
     const std::optional<torch::Tensor>& image_token_mask, const std::optional<torch::Tensor>& fix_routing_mask,
     const std::optional<torch::Tensor>& to_physical_map, const std::optional<torch::Tensor>& logical_count,
@@ -30,7 +31,9 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     DJ_HOST_ASSERT(x.dim() == 2 and weight.dim() == 2);
     DJ_HOST_ASSERT(x.device().type() == c10::DeviceType::PrivateUse1 or (runtime->get_dry_run() and x.is_meta()));
     const auto m = x.size(0), k = x.size(1), n = weight.size(0);
-    DJ_HOST_ASSERT(m <= layout::kNumMaxTokens and k > 0 and k % 128 == 0 and n > 0 and n <= 512 and n % 4 == 0);
+    // `n` is the number of gate columns (routed experts + sink + zero padding, a multiple of
+    // FRAC_MN); `num_experts` is the prefix that competes in the top-k.
+    DJ_HOST_ASSERT(m <= layout::kNumMaxTokens and k > 0 and k % 128 == 0 and n > 0 and n <= 528 and n % 4 == 0);
     const auto check_tensor = [&](const torch::Tensor& tensor, torch::ScalarType dtype, at::IntArrayRef shape, bool dense = true) {
         DJ_HOST_ASSERT(tensor.device() == x.device());
         DJ_HOST_ASSERT(tensor.scalar_type() == dtype and tensor.sizes() == shape);
@@ -38,8 +41,17 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     };
     check_tensor(x, torch::kBFloat16, {m, k});
     check_tensor(weight, torch::kBFloat16, {n, k});
-    DJ_HOST_ASSERT(num_topk > 0 and num_topk <= n and num_topk <= 32 and ep_rank >= 0 and std::isfinite(routed_scaling_factor));
-    DJ_HOST_ASSERT(scoring_func == "sqrtsoftplus");
+    const auto num_selectable = num_experts ? num_experts : static_cast<uint32_t>(n) - num_sink;
+    DJ_HOST_ASSERT(num_selectable > 0 and num_selectable + num_sink <= static_cast<uint32_t>(n),
+                   "num_experts + num_sink must not exceed the gate columns");
+    DJ_HOST_ASSERT(num_topk > 0 and num_topk <= num_selectable and num_topk <= 32 and ep_rank >= 0 and
+                   std::isfinite(routed_scaling_factor));
+    DJ_HOST_ASSERT(scoring_func == "sqrtsoftplus" or scoring_func == "identity",
+                   "scoring_func must be 'sqrtsoftplus' or 'identity'");
+    const bool identity_score = scoring_func == "identity";
+    const bool softmax_weights = weight_mode == "softmax" or (weight_mode.empty() and identity_score);
+    DJ_HOST_ASSERT(weight_mode.empty() or weight_mode == "normalize" or weight_mode == "softmax",
+                   "weight_mode must be '', 'normalize' or 'softmax'");
     if (not use_shared_as_routed) {
         num_shared_experts = 0;
     } else {
@@ -123,6 +135,8 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
         .num_shared_experts = num_shared_experts,
         .num_k_splits = num_k_splits,
         .num_fixed_rows = num_fixed_rows,
+        .num_selectable = num_selectable,
+        .num_sink = num_sink,
         .has_bias = bias.has_value(),
         .has_image_bias = image_bias.has_value(),
         .has_mask = mask.has_value(),
@@ -130,6 +144,9 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
         .has_physical_map = to_physical_map.has_value(),
         .has_unmapped_output = unmapped_topk_idx.has_value(),
         .has_random_routing = force_random.has_value(),
+        .identity_score = identity_score,
+        .softmax_weights = softmax_weights,
+        .sink_join_softmax = sink_join_softmax,
     });
     return {topk_idx, topk_weights};
 }
@@ -138,7 +155,10 @@ static void register_apis(py::module_& m) {
     m.def("bf16_mega_gate", &bf16_mega_gate,
           py::arg("x"), py::arg("weight"), py::arg("num_topk"), py::arg("use_shared_as_routed"),
           py::arg("num_shared_experts"), py::arg("routed_scaling_factor"), py::arg("ep_rank"),
-          py::arg("scoring_func") = "sqrtsoftplus", py::arg("mask") = std::nullopt, py::arg("bias") = std::nullopt,
+          py::arg("scoring_func") = "sqrtsoftplus",
+          py::arg("num_experts") = 0, py::arg("num_sink") = 0, py::arg("weight_mode") = "",
+          py::arg("sink_join_softmax") = true,
+          py::arg("mask") = std::nullopt, py::arg("bias") = std::nullopt,
           py::arg("image_bias") = std::nullopt, py::arg("image_token_mask") = std::nullopt,
           py::arg("fix_routing_mask") = std::nullopt, py::arg("to_physical_map") = std::nullopt,
           py::arg("logical_count") = std::nullopt, py::arg("unmapped_topk_idx") = std::nullopt,

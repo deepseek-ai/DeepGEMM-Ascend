@@ -28,7 +28,9 @@ template <uint32_t SHAPE_N, uint32_t SHAPE_K,
           uint32_t kNumTopk, uint32_t kNumSharedExperts, uint32_t kNumCachedDuplicates,
           bool kHasBias, bool kHasImageBias, bool kHasMask, bool kHasFixedRouting,
           bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kHasRandomRouting,
-          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline>
+          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline,
+          uint32_t kNumSelectable = SHAPE_N, uint32_t kNumSink = 0,
+          bool kIdentityScore = false, bool kSoftmaxWeights = false, bool kSinkJoinSoftmax = true>
 __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
     asc_init();
 
@@ -56,7 +58,8 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
         constexpr layout::UBLayout ub_layout{
             SHAPE_N, kNumSharedExperts, kNumRows, kNumKSplits, kNumCachedDuplicates,
             kHasImageBias, kHasMask, kHasFixedRouting,
-            kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting, asc_get_vf_len(), kNumTopk};
+            kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting, asc_get_vf_len(), kNumTopk,
+            kNumSelectable, kNumSink};
         static_assert(ub_layout.num_bytes <= UBSizeBytes);
         // Single-wave staging overlaps FIX to UB with the paired AIV stores to GM.
         constexpr bool kUseFixStaging = layout::use_fix_staging(BLOCK_M, BLOCK_N, MAD_M, MAD_N, ub_layout.num_bytes, kPipeline);
@@ -169,7 +172,8 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
         constexpr layout::UBLayout ub_layout{
             SHAPE_N, kNumSharedExperts, kNumRows, kNumKSplits, kNumCachedDuplicates,
             kHasImageBias, kHasMask, kHasFixedRouting,
-            kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting, asc_get_vf_len(), kNumTopk};
+            kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting, asc_get_vf_len(), kNumTopk,
+            kNumSelectable, kNumSink};
         static_assert(ub_layout.num_bytes <= UBSizeBytes);
         constexpr ub_ptr<float> scores(kNumRows, ub_layout.stride);
         const auto ub_selected = reinterpret_cast<__ubuf__ int32_t*>(ub_layout.selected);
@@ -305,7 +309,8 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                 if constexpr (ub_layout.num_row_list_bytes == 0 and not kFuseScore) {
                     if (need_scores) {
                         vf_score<SHAPE_N, ub_layout.stride, kNumKSplits,
-                                 (kNumRows >= 4 and kNumTopk <= 10) ? 2 : 1>(scores.ptr(), num_rows, ub_status);
+                                 (kNumRows >= 4 and kNumTopk <= 10) ? 2 : 1, kNumSelectable, kIdentityScore, kNumSink>(
+                                     scores.ptr(), num_rows, ub_status);
                         asc_sync_pipe(PIPE_V);
                     }
                 }
@@ -323,13 +328,16 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                     vf_route_packed<SHAPE_N, kNumTopk, kNumSharedExperts, kNumCachedDuplicates,
                                     kHasBias, kHasImageBias, kHasMask, kHasFixedRouting,
                                     kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting,
-                                    kNumRows, kNumKSplits>(token_idx, num_rows, active_rows);
+                                    kNumRows, kNumKSplits, kNumSelectable, kNumSink,
+                                    kIdentityScore, kSoftmaxWeights, kSinkJoinSoftmax>(
+                                        token_idx, num_rows, active_rows);
                 } else {
                     for (uint32_t row_idx = 0; row_idx < num_rows; row_idx += ub_layout.num_packed_rows) {
                         const auto output = ub_selected + row_idx * ub_layout.output_stride / sizeof(int32_t);
                         if constexpr (ub_layout.num_packed_rows > 1) {
                             vf_gate_packed<SHAPE_N, kNumTopk, kNumSharedExperts, ub_layout.stride,
-                                           kNumCachedDuplicates, kHasPhysicalMap, kHasUnmappedOutput, ub_layout.packed_width>(
+                                           kNumCachedDuplicates, kHasPhysicalMap, kHasUnmappedOutput, ub_layout.packed_width,
+                                           kNumSelectable, kNumSink, kIdentityScore, kSoftmaxWeights, kSinkJoinSoftmax>(
                                 scores.ptr() + row_idx * ub_layout.stride, ub_bias, kHasBias, output,
                                 ub_ranking, ub_map, reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args,
                                 ub_status + row_idx, token_idx + row_idx,
@@ -347,7 +355,8 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                             const auto row_bias = image ? ub_bias + ub_layout.stride : ub_bias;
                             if (kHasFixedRouting and ub_flags[2 * ub_layout.flag_stride + row_idx])
                                 vf_gate<SHAPE_N, kNumTopk, kNumSharedExperts, kNumCachedDuplicates,
-                                        kHasPhysicalMap, kHasUnmappedOutput, true>(
+                                        kHasPhysicalMap, kHasUnmappedOutput, true, 0, kNumKSplits,
+                                        kNumSelectable, kNumSink, kIdentityScore, kSoftmaxWeights, kSinkJoinSoftmax>(
                                     scores.ptr() + row_idx * ub_layout.stride, nullptr, false, output, ub_ranking, ub_map,
                                     reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args,
                                     reinterpret_cast<__ubuf__ int64_t*>(
@@ -356,7 +365,8 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                             else
                                 vf_gate<SHAPE_N, kNumTopk, kNumSharedExperts, kNumCachedDuplicates,
                                         kHasPhysicalMap, kHasUnmappedOutput, false,
-                                        kFuseScore ? ub_layout.stride : 0, kNumKSplits>(
+                                        kFuseScore ? ub_layout.stride : 0, kNumKSplits,
+                                        kNumSelectable, kNumSink, kIdentityScore, kSoftmaxWeights, kSinkJoinSoftmax>(
                                     scores.ptr() + row_idx * ub_layout.stride, row_bias, kHasBias or image, output, ub_ranking, ub_map,
                                     reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args, nullptr,
                                     ub_status + row_idx, token_idx + row_idx);

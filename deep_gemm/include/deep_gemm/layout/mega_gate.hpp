@@ -40,14 +40,20 @@ constexpr uint32_t get_num_packed_rows(uint32_t num_rows, uint32_t num_physical_
 
 // Shared host/device UB placement; offsets and lengths are in bytes.
 struct UBLayout {
+    // `num_experts` is the number of cols the gate GEMM produces (weight rows, including
+    // any sink row and its zero padding); `num_selectable` is the prefix that competes in
+    // the top-k. `num_sink` slots only feed the normalisation denominator and are not
+    // emitted, while `num_shared_experts` slots are emitted with a fixed weight of 1.0.
     uint32_t num_experts, num_shared_experts, num_rows, num_k_splits;
     uint32_t num_cached_duplicates;
     bool has_image_bias, has_mask, has_fixed_routing;
     bool has_physical_map, has_unmapped_output, has_random_routing;
     uint32_t num_vector_bytes, num_topk;
+    uint32_t num_selectable, num_sink;
 
     const uint32_t stride = aligned(num_experts, FRAC_MN);
     const uint32_t num_physical_topk = num_topk + num_shared_experts;
+    const uint32_t num_norm = num_physical_topk + num_sink;
     const uint32_t weights_offset = aligned(num_physical_topk * sizeof(int64_t), 32u);
     const uint32_t logical_offset = weights_offset + aligned(num_physical_topk * sizeof(float), 32u);
     const uint32_t output_stride = logical_offset + (has_unmapped_output ? aligned(num_topk * sizeof(int64_t), 32u) : 0);

@@ -7,7 +7,8 @@
 
 namespace deep_gemm::mega_gate {
 
-template <uint32_t SHAPE_N, uint32_t kStride, uint32_t kNumKSplits, uint32_t kUnroll, bool kMaskRows = false>
+template <uint32_t SHAPE_N, uint32_t kStride, uint32_t kNumKSplits, uint32_t kUnroll, bool kMaskRows = false,
+          uint32_t kNumSelectable = SHAPE_N, bool kIdentityScore = false, uint32_t kNumSink = 0>
 __simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __ubuf__ uint32_t* status, uint64_t active_rows = UINT64_MAX) {
     constexpr uint32_t kNumVectorElements = asc_get_vf_len() / sizeof(float);
     const auto mask = asc_create_mask_b32(PAT_ALL);
@@ -20,9 +21,11 @@ __simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __u
         asc_duplicate_scalar(zeros, 0u);
         asc_duplicate_scalar(ones, 1u);
         errors = zeros;
+        // Identity scoring keeps the split sum (and the finite check) but drops the
+        // sqrt-softplus polynomial, so the raw logit is what ranks and normalises.
         // Bisheng miscompiles the masked-row loop when unrolling an incomplete vector group.
-        #pragma clang loop unroll_count(SHAPE_N % (kNumVectorElements * kUnroll) == 0 ? kUnroll : 1)
-        for (uint32_t expert_idx = 0; expert_idx < SHAPE_N; expert_idx += kNumVectorElements) {
+        #pragma clang loop unroll_count(kNumSelectable % (kNumVectorElements * kUnroll) == 0 ? kUnroll : 1)
+        for (uint32_t expert_idx = 0; expert_idx < kNumSelectable; expert_idx += kNumVectorElements) {
             vector_float value, invalid;
             // Read token-major partials in a fixed order, then compact scores in place.
             auto partial_ptr = values + row_idx * kNumKSplits * kStride + expert_idx;
@@ -38,9 +41,10 @@ __simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __u
             vector_bool finite;
             asc_eq(finite, invalid, invalid, mask);
             asc_select(bad, zeros, ones, finite);
-            uint32_t count = SHAPE_N - expert_idx;
+            uint32_t count = kNumSelectable - expert_idx;
             asc_select(bad, bad, zeros, asc_update_mask_b32(count));
             asc_add(errors, errors, bad, mask);
+            if constexpr (not kIdentityScore) {
             // Same sqrt(log1p(q)/q) polynomial as tile-kernels' Ascend gate.
             vector_float a, t, p, negative, positive;
             vector_bool is_positive;
@@ -69,16 +73,33 @@ __simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __u
             asc_mula(positive, negative, negative, mask);
             asc_sqrt(positive, positive, mask);
             asc_select(value, positive, negative, is_positive);
+            }
             asc_add(value, value, invalid, mask);
-            uint32_t remaining = SHAPE_N - expert_idx;
+            uint32_t remaining = kNumSelectable - expert_idx;
             asc_storealign(values + row_idx * kStride + expert_idx, value, asc_update_mask_b32(remaining));
+        }
+        // Sink columns sit past the selectable prefix but still have to be reduced across the
+        // K splits. A vector load starting at the sink column stays inside UB (the next
+        // layout region follows the score rows); only the first kNumSink lanes are stored.
+        if constexpr (kNumSink != 0) {
+            auto sink_ptr = values + row_idx * kNumKSplits * kStride + kNumSelectable;
+            vector_float sink_value;
+            asc_loadalign_postupdate(sink_value, sink_ptr, kStride);
+            #pragma clang loop unroll(disable)
+            for (uint32_t split_idx = 1; split_idx < kNumKSplits; ++ split_idx) {
+                vector_float sink_partial;
+                asc_loadalign_postupdate(sink_partial, sink_ptr, kStride);
+                asc_add(sink_value, sink_value, sink_partial, mask);
+            }
+            uint32_t sink_count = kNumSink;      // asc_update_mask_b32 takes a mutable lvalue
+            asc_storealign(values + row_idx * kStride + kNumSelectable, sink_value, asc_update_mask_b32(sink_count));
         }
         asc_reduce_sum(errors, errors, mask);
         asc_storealign_1st(status + row_idx, errors);
     }
 }
 
-template <uint32_t SHAPE_N, uint32_t kNumTopk, bool kFixed>
+template <uint32_t SHAPE_N, uint32_t kNumTopk, bool kFixed, uint32_t kNumSelectable = SHAPE_N>
 __simd_callee__ inline vector_int32_t select_topk(
     __ubuf__ float* scores, __ubuf__ float* bias, bool has_bias, __ubuf__ float* ranking,
     __ubuf__ int64_t* fixed, vector_uint32_t& errors) {
@@ -86,7 +107,7 @@ __simd_callee__ inline vector_int32_t select_topk(
     const auto mask = asc_create_mask_b32(PAT_ALL);
     uint32_t count = 1;
     const auto first = asc_update_mask_b32(count);
-    count = ceil_div(SHAPE_N, kNumElements);
+    count = ceil_div(kNumSelectable, kNumElements);
     const auto column_mask = asc_update_mask_b32(count);
     vector_int32_t lanes, column_offsets, lane_mask, invalid, result, candidates;
     vector_uint32_t zeros, ones;
@@ -103,10 +124,10 @@ __simd_callee__ inline vector_int32_t select_topk(
     candidates = lanes;
     if constexpr (not kFixed) {
         #pragma clang loop unroll(disable)
-        for (uint32_t offset = 0; offset < SHAPE_N; offset += kNumElements) {
+        for (uint32_t offset = 0; offset < kNumSelectable; offset += kNumElements) {
             vector_float value, ranking_bias;
             vector_bool valid_number;
-            uint32_t remaining = SHAPE_N - offset;
+            uint32_t remaining = kNumSelectable - offset;
             const auto valid = asc_update_mask_b32(remaining);
             asc_loadalign(value, scores + offset);
             if (has_bias) {
@@ -133,11 +154,11 @@ __simd_callee__ inline vector_int32_t select_topk(
         asc_loadalign(packed, reinterpret_cast<__ubuf__ int32_t*>(fixed));
         asc_deintlv(result, high, packed, reinterpret_cast<vector_int32_t&>(zeros));
         asc_eq_scalar(valid, high, 0, selected_mask);
-        asc_lt_scalar(valid, reinterpret_cast<vector_uint32_t&>(result), SHAPE_N, valid);
+        asc_lt_scalar(valid, reinterpret_cast<vector_uint32_t&>(result), kNumSelectable, valid);
         asc_select(bad, zeros, ones, valid);
         asc_select(bad, bad, zeros, selected_mask);
         asc_add(errors, errors, bad, mask);
-        asc_min_scalar(reinterpret_cast<vector_uint32_t&>(result), reinterpret_cast<vector_uint32_t&>(result), SHAPE_N - 1, mask);
+        asc_min_scalar(reinterpret_cast<vector_uint32_t&>(result), reinterpret_cast<vector_uint32_t&>(result), kNumSelectable - 1, mask);
     } else {
         asc_mem_bar(VST_VLD);
         #pragma clang loop unroll(disable)
@@ -236,16 +257,19 @@ __simd_callee__ inline void map_experts(
 
 template <uint32_t SHAPE_N, uint32_t kNumTopk, uint32_t kNumShared, uint32_t kNumCached,
           bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kFixed,
-          uint32_t kScoreStride = 0, uint32_t kNumKSplits = 1>
+          uint32_t kScoreStride = 0, uint32_t kNumKSplits = 1,
+          uint32_t kNumSelectable = SHAPE_N, uint32_t kNumSink = 0,
+          bool kIdentityScore = false, bool kSoftmaxWeights = false, bool kSinkJoinSoftmax = true>
 __simd_vf__ inline void vf_gate(
     __ubuf__ float* scores, __ubuf__ float* bias, bool has_bias, __ubuf__ int32_t* output,
     __ubuf__ float* ranking, __ubuf__ int32_t* map, __ubuf__ uint32_t* counts,
     __ubuf__ layout::GateArgs* args, __ubuf__ int64_t* fixed, __ubuf__ uint32_t* status, uint32_t token_idx) {
     if constexpr (kScoreStride != 0) {
-        score<SHAPE_N, kScoreStride, kNumKSplits, 1>(scores, 1, status);
+        score<SHAPE_N, kScoreStride, kNumKSplits, 1, false, kNumSelectable, kIdentityScore, kNumSink>(scores, 1, status);
         asc_mem_bar(VST_VLD);
     }
     constexpr uint32_t kNumPhysicalTopk = kNumTopk + kNumShared;
+    constexpr uint32_t kNumNorm = kNumPhysicalTopk + kNumSink;
     constexpr uint32_t kWeightsOffset = aligned(kNumPhysicalTopk * sizeof(int64_t), 32u) / sizeof(float);
     constexpr uint32_t kLogicalOffset = kWeightsOffset + aligned(kNumPhysicalTopk * sizeof(float), 32u) / sizeof(float);
     const auto mask = asc_create_mask_b32(PAT_ALL);
@@ -253,6 +277,8 @@ __simd_vf__ inline void vf_gate(
     const auto top_mask = asc_update_mask_b32(count);
     count = kNumPhysicalTopk;
     const auto physical_mask = asc_update_mask_b32(count);
+    count = kNumNorm;
+    const auto norm_mask = asc_update_mask_b32(count);
     count = 2 * kNumPhysicalTopk;
     const auto index_mask = asc_update_mask_b32(count);
     vector_uint32_t zeros, errors, missing;
@@ -262,27 +288,49 @@ __simd_vf__ inline void vf_gate(
     asc_loadalign_brc(recorded, status);
     count = 1;
     asc_select(errors, recorded, zeros, asc_update_mask_b32(count));
-    vector_int32_t logical = select_topk<SHAPE_N, kNumTopk, kFixed>(scores, bias, has_bias, ranking, fixed, errors);
+    vector_int32_t logical = select_topk<SHAPE_N, kNumTopk, kFixed, kNumSelectable>(scores, bias, has_bias, ranking, fixed, errors);
 
-    // Unbiased normalization and shared slots.
+    // Tail slots: emitted shared experts carry their id above the weight rows, while sink
+    // slots point at their own column inside the weight rows (they only feed the sum).
+    vector_int32_t shared, high;
+    asc_arange(shared, int32_t(SHAPE_N - kNumTopk));
+    asc_select(logical, logical, shared, top_mask);
+    if constexpr (kNumSink != 0) {
+        // Lanes past the emitted slots point at their own gate column (sink input).
+        vector_int32_t sink_col;
+        asc_arange(sink_col, int32_t(kNumSelectable - kNumPhysicalTopk));
+        asc_select(logical, logical, sink_col, physical_mask);
+    }
+
+    // Unbiased normalization; sink slots join the denominator but are never emitted.
     vector_float weights, denominator, scale, one;
-    asc_gather(weights, scores, reinterpret_cast<vector_uint32_t&>(logical), top_mask);
-    asc_reduce_sum(denominator, weights, top_mask);
+    asc_gather(weights, scores, reinterpret_cast<vector_uint32_t&>(logical), norm_mask);
+    if constexpr (kSoftmaxWeights) {
+        const auto reduce_mask = kSinkJoinSoftmax ? norm_mask : top_mask;
+        vector_float maximum;
+        asc_reduce_max(maximum, weights, reduce_mask);
+        asc_duplicate(maximum, maximum, mask);
+        asc_sub(weights, weights, maximum, reduce_mask);
+        asc_exp(weights, weights, reduce_mask);
+        asc_reduce_sum(denominator, weights, reduce_mask);
+    } else {
+        asc_reduce_sum(denominator, weights, norm_mask);
+        asc_duplicate(denominator, denominator, mask);
+        asc_add_scalar(denominator, denominator, 1e-20f, mask);
+    }
     asc_duplicate(denominator, denominator, mask);
-    asc_add_scalar(denominator, denominator, 1e-20f, mask);
     asc_loadalign_brc(scale, &args->routed_scaling_factor);
-    asc_div(weights, weights, denominator, top_mask);
-    asc_mul(weights, weights, scale, top_mask);
-    asc_duplicate_scalar(one, 1.0f);
-    asc_select(weights, weights, one, top_mask);
+    asc_div(weights, weights, denominator, norm_mask);
+    asc_mul(weights, weights, scale, norm_mask);
+    if constexpr (not kSoftmaxWeights) {
+        asc_duplicate_scalar(one, 1.0f);
+        asc_select(weights, weights, one, top_mask);
+    }
     asc_storealign(reinterpret_cast<__ubuf__ float*>(output + kWeightsOffset), weights, physical_mask);
     if constexpr (kHasUnmappedOutput) {
         count = 2 * kNumTopk;
         store_indices(output + kLogicalOffset, logical, reinterpret_cast<vector_int32_t&>(zeros), asc_update_mask_b32(count));
     }
-    vector_int32_t shared, high;
-    asc_arange(shared, int32_t(SHAPE_N - kNumTopk));
-    asc_select(logical, logical, shared, top_mask);
     high = reinterpret_cast<vector_int32_t&>(zeros);
 
     // Gather the selected physical replicas.
@@ -593,7 +641,7 @@ __simd_callee__ inline void masked_packed(__ubuf__ int32_t* output, __ubuf__ uin
     asc_scatter(status, zeros, rows, first);
 }
 
-template <uint32_t SHAPE_N, uint32_t kWidth>
+template <uint32_t SHAPE_N, uint32_t kWidth, uint32_t kNumSelectable = SHAPE_N>
 __simd_callee__ inline void scan_experts(
     __ubuf__ float* scores, __ubuf__ float* bias, bool has_bias, __ubuf__ float* ranking,
     vector_uint32_t& expert, vector_uint32_t& score_address, vector_uint32_t rank_base,
@@ -601,7 +649,7 @@ __simd_callee__ inline void scan_experts(
     vector_uint32_t address;
     vector_float value;
     vector_bool valid, finite, better;
-    asc_lt_scalar(valid, expert, SHAPE_N, mask);
+    asc_lt_scalar(valid, expert, kNumSelectable, mask);
     asc_gather_datablock(value, scores, score_address, mask);
     if (has_bias) {
         vector_float b;
@@ -620,12 +668,15 @@ __simd_callee__ inline void scan_experts(
 }
 
 template <uint32_t SHAPE_N, uint32_t kNumTopk, uint32_t kNumShared, uint32_t kNumCached,
-          bool kHasPhysicalMap, bool kHasUnmappedOutput>
+          bool kHasPhysicalMap, bool kHasUnmappedOutput,
+          uint32_t kNumSelectable = SHAPE_N, uint32_t kNumSink = 0,
+          bool kSoftmaxWeights = false, bool kSinkJoinSoftmax = true>
 __simd_callee__ inline void store_gate_part(
     __ubuf__ int32_t* output, __ubuf__ int32_t* map, __ubuf__ uint32_t* counts, __ubuf__ layout::GateArgs* args,
     vector_uint32_t logical, vector_float weights, vector_float denominator, vector_uint32_t columns,
     vector_uint32_t rows, vector_uint32_t& errors, vector_uint32_t& missing, uint32_t token_idx, vector_bool mask, uint32_t offset) {
     constexpr uint32_t kNumPhysical = kNumTopk + kNumShared;
+    constexpr uint32_t kNumNorm = kNumPhysical + kNumSink;
     constexpr uint32_t kWeightsOffset = aligned(kNumPhysical * sizeof(int64_t), 32u) / sizeof(float);
     constexpr uint32_t kLogicalOffset = kWeightsOffset + aligned(kNumPhysical * sizeof(float), 32u) / sizeof(float);
     constexpr uint32_t kOutputStride = kLogicalOffset + (kHasUnmappedOutput ? aligned(kNumTopk * sizeof(int64_t), 32u) / sizeof(float) : 0);
@@ -637,10 +688,15 @@ __simd_callee__ inline void store_gate_part(
     asc_duplicate_scalar(zeros, 0u);
     vector_float scale, one;
     asc_loadalign_brc(scale, &args->routed_scaling_factor);
-    asc_div(weights, weights, denominator, top_mask);
-    asc_mul(weights, weights, scale, top_mask);
-    asc_duplicate_scalar(one, 1.0f);
-    asc_select(weights, weights, one, top_mask);
+    // Softmax mode divides every emitted slot (shared slots included); the score-ratio mode
+    // divides the routed ones and pins shared slots to 1.0.
+    const auto weight_mask = kSoftmaxWeights ? physical_mask : top_mask;
+    asc_div(weights, weights, denominator, weight_mask);
+    asc_mul(weights, weights, scale, weight_mask);
+    if constexpr (not kSoftmaxWeights) {
+        asc_duplicate_scalar(one, 1.0f);
+        asc_select(weights, weights, one, top_mask);
+    }
     asc_mul_scalar(base, rows, kOutputStride, mask);
     asc_add(address, base, slots, mask);
     asc_add_scalar(address, address, kWeightsOffset, mask);
@@ -656,6 +712,12 @@ __simd_callee__ inline void store_gate_part(
     }
     asc_add_scalar(shared, slots, SHAPE_N - kNumTopk, mask);
     asc_select(logical, logical, shared, top_mask);
+    if constexpr (kNumSink != 0) {
+        // Sink slots point at their own gate column and are never emitted.
+        vector_uint32_t sink_col;
+        asc_add_scalar(sink_col, slots, uint32_t(int32_t(kNumSelectable - kNumPhysical)), mask);
+        asc_select(logical, logical, sink_col, physical_mask);
+    }
     vector_uint32_t high = zeros, part_missing = zeros;
     if constexpr (kHasPhysicalMap) {
         vector_uint32_t token;
@@ -670,7 +732,9 @@ __simd_callee__ inline void store_gate_part(
 }
 
 template <uint32_t SHAPE_N, uint32_t kNumTopk, uint32_t kNumShared, uint32_t kStride, uint32_t kNumCached,
-          bool kHasPhysicalMap, bool kHasUnmappedOutput, uint32_t kWidth, bool kIndirect = false, bool kFixed = false>
+          bool kHasPhysicalMap, bool kHasUnmappedOutput, uint32_t kWidth, bool kIndirect = false, bool kFixed = false,
+          uint32_t kNumSelectable = SHAPE_N, uint32_t kNumSink = 0,
+          bool kIdentityScore = false, bool kSoftmaxWeights = false, bool kSinkJoinSoftmax = true>
 __simd_callee__ inline void gate_packed(
     __ubuf__ float* scores, __ubuf__ float* bias, bool has_bias, __ubuf__ int32_t* output,
     __ubuf__ float* ranking, __ubuf__ int32_t* map, __ubuf__ uint32_t* counts,
@@ -714,10 +778,10 @@ __simd_callee__ inline void gate_packed(
     asc_mul_scalar(score_address, score_address, uint32_t(sizeof(float)), mask);
     if constexpr (not kFixed) {
         #pragma clang loop unroll(disable)
-        for (uint32_t offset = 0; offset < SHAPE_N; offset += 2 * kWidth) {
-            scan_experts<SHAPE_N, kWidth>(scores, bias, has_bias, ranking, expert, score_address, rank_base, maxima0,
+        for (uint32_t offset = 0; offset < kNumSelectable; offset += 2 * kWidth) {
+            scan_experts<SHAPE_N, kWidth, kNumSelectable>(scores, bias, has_bias, ranking, expert, score_address, rank_base, maxima0,
                                           candidates0, negative_inf, mask);
-            scan_experts<SHAPE_N, kWidth>(scores, bias, has_bias, ranking, expert, score_address, rank_base, maxima1,
+            scan_experts<SHAPE_N, kWidth, kNumSelectable>(scores, bias, has_bias, ranking, expert, score_address, rank_base, maxima1,
                                           candidates1, negative_inf, mask);
         }
     }
@@ -736,11 +800,11 @@ __simd_callee__ inline void gate_packed(
         asc_add_scalar(address, address, 1u, mask);
         asc_gather(high, reinterpret_cast<__ubuf__ uint32_t*>(fixed), address, selected);
         asc_eq_scalar(valid, high, 0u, selected);
-        asc_lt_scalar(valid, result, SHAPE_N, valid);
+        asc_lt_scalar(valid, result, kNumSelectable, valid);
         asc_select(bad, zeros, ones, valid);
         asc_select(bad, bad, zeros, selected);
         asc_add(errors, errors, bad, mask);
-        asc_min_scalar(result, result, SHAPE_N - 1, mask);
+        asc_min_scalar(result, result, kNumSelectable - 1, mask);
     } else {
         asc_mem_bar(VST_VLD);
         #pragma clang loop unroll(disable)
@@ -779,16 +843,18 @@ __simd_callee__ inline void gate_packed(
                 asc_mul_scalar(expert, columns, 2 * kWidth, mask);
                 asc_add(expert, expert, winner_offset, mask);
                 #pragma clang loop unroll(disable)
-                for (uint32_t offset = 0; offset < ceil_div(SHAPE_N, 2 * kWidth); offset += kWidth) {
+                for (uint32_t offset = 0; offset < ceil_div(kNumSelectable, 2 * kWidth); offset += kWidth) {
                     vector_float value;
                     vector_bool valid, better;
-                    asc_lt_scalar(valid, expert, SHAPE_N, mask);
+                    asc_lt_scalar(valid, expert, kNumSelectable, mask);
                     asc_add(address, rank_base, expert, mask);
                     asc_gather(value, ranking, address, valid);
                     vector_bool selected;
                     asc_ne(selected, expert, best, valid);
                     asc_select(value, value, negative_inf, selected);
-                    asc_gt(better, value, next_max, mask);
+                    // Also mask by `valid`: a masked gather keeps its previous value, so an
+                    // out-of-range lane would otherwise win the comparison with stale data.
+                    asc_gt(better, value, next_max, valid);
                     asc_select(next_max, value, next_max, better);
                     asc_select(next_idx, expert, next_idx, better);
                     asc_add_scalar(expert, expert, 2 * kWidth * kWidth, mask);
@@ -814,30 +880,72 @@ __simd_callee__ inline void gate_packed(
             }
         }
     }
-    vector_bool top_mask;
+    // Keep one mask per half: the high-half bound used to overwrite the shared mask, which
+    // also starved the low half of its own slots.
+    constexpr uint32_t kNumLowSlots = kNumTopk < kWidth ? kNumTopk : kWidth;
+    constexpr uint32_t kNumHighSlots = kNumTopk > kWidth ? kNumTopk - kWidth : 0;
+    vector_bool top_mask, low_mask, high_mask;
     asc_lt_scalar(top_mask, columns, kNumTopk, mask);
+    asc_lt_scalar(low_mask, columns, kNumLowSlots, mask);
+    asc_lt_scalar(high_mask, columns, kNumHighSlots, mask);
     asc_eq_scalar(first, columns, 0u, mask);
     vector_uint32_t address, missing = zeros;
     vector_float weights, weights_hi, denominator, zero;
     asc_duplicate_scalar(zero, 0.0f);
     asc_add(address, score_base, result, mask);
-    asc_gather(weights, scores, address, top_mask);
-    asc_select(weights, weights, zero, top_mask);
+    asc_gather(weights, scores, address, low_mask);
+    asc_select(weights, weights, zero, low_mask);
     weights_hi = zero;
-    if constexpr (kNumTopk > kWidth) {
-        asc_lt_scalar(top_mask, columns, kNumTopk - kWidth, mask);
+    if constexpr (kNumHighSlots != 0) {
         asc_add(address, score_base, result_hi, mask);
-        asc_gather(weights_hi, scores, address, top_mask);
-        asc_select(weights_hi, weights_hi, zero, top_mask);
+        asc_gather(weights_hi, scores, address, high_mask);
+        asc_select(weights_hi, weights_hi, zero, high_mask);
     }
-    asc_add(denominator, weights, weights_hi, mask);
-    row_sum<kWidth>(denominator, lanes);
-    asc_add_scalar(denominator, denominator, 1e-20f, mask);
+    constexpr uint32_t kNumNorm = kNumPhysical + kNumSink;
+    if constexpr (kSoftmaxWeights) {
+        // The sink joins the 13-way softmax: park its logit in one free high-half slot and
+        // poison the other free slots so the row max / sum ignore them.
+        vector_float negative_inf_v, sink_val, vmax;
+        asc_duplicate_scalar(negative_inf_v, -__builtin_inff());
+        asc_select(weights, weights, negative_inf_v, low_mask);
+        if constexpr (kNumHighSlots != 0)
+            asc_select(weights_hi, weights_hi, negative_inf_v, high_mask);
+        else
+            weights_hi = negative_inf_v;                       // 高半区整段空置
+        if constexpr (kNumSink != 0) {
+            vector_uint32_t sink_addr;
+            asc_duplicate_scalar(sink_val, 0.0f);
+            asc_add_scalar(sink_addr, score_base, uint32_t(kNumSelectable), mask);
+            asc_gather(sink_val, scores, sink_addr, mask);
+            if constexpr (kNumPhysical < kWidth) {
+                vector_bool is_sink;
+                asc_eq_scalar(is_sink, columns, int32_t(kNumPhysical), mask);
+                asc_select(weights, sink_val, weights, is_sink);
+            } else {
+                vector_bool is_sink;
+                asc_eq_scalar(is_sink, columns, int32_t(kNumPhysical - kWidth), mask);
+                asc_select(weights_hi, sink_val, weights_hi, is_sink);
+            }
+        }
+        asc_max(vmax, weights, weights_hi, mask);
+        row_max<kWidth>(vmax, lanes);
+        asc_sub(weights, weights, vmax, mask);
+        asc_sub(weights_hi, weights_hi, vmax, mask);
+        asc_exp(weights, weights, mask);
+        asc_exp(weights_hi, weights_hi, mask);
+        asc_add(denominator, weights, weights_hi, mask);
+        row_sum<kWidth>(denominator, lanes);
+    } else {
+        asc_add(denominator, weights, weights_hi, mask);
+        row_sum<kWidth>(denominator, lanes);
+        asc_add_scalar(denominator, denominator, 1e-20f, mask);
+    }
     #pragma clang loop unroll(disable)
-    for (uint32_t offset = 0; offset < kNumPhysical; offset += kWidth) {
+    for (uint32_t offset = 0; offset < (kSoftmaxWeights ? kNumNorm : kNumPhysical); offset += kWidth) {
         const auto logical = offset == 0 ? result : result_hi;
         const auto selected_weights = offset == 0 ? weights : weights_hi;
-        store_gate_part<SHAPE_N, kNumTopk, kNumShared, kNumCached, kHasPhysicalMap, kHasUnmappedOutput>(
+        store_gate_part<SHAPE_N, kNumTopk, kNumShared, kNumCached, kHasPhysicalMap, kHasUnmappedOutput,
+                        kNumSelectable, kNumSink, kSoftmaxWeights, kSinkJoinSoftmax>(
             output, map, counts, args, logical, selected_weights, denominator, columns, rows,
             errors, missing, token_idx, mask, offset);
     }
@@ -859,12 +967,15 @@ __simd_vf__ inline void vf_check_status(__ubuf__ uint32_t* status, uint32_t num_
 template <uint32_t SHAPE_N, uint32_t kNumTopk, uint32_t kNumSharedExperts, uint32_t kNumCachedDuplicates,
           bool kHasBias, bool kHasImageBias, bool kHasMask, bool kHasFixedRouting,
           bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kHasRandomRouting,
-          uint32_t kNumRows, uint32_t kNumKSplits>
+          uint32_t kNumRows, uint32_t kNumKSplits,
+          uint32_t kNumSelectable = SHAPE_N, uint32_t kNumSink = 0,
+          bool kIdentityScore = false, bool kSoftmaxWeights = false, bool kSinkJoinSoftmax = true>
 __simd_vf__ inline void vf_route_packed(uint32_t token_idx, uint32_t num_rows, uint64_t active_rows) {
     constexpr layout::UBLayout ub_layout{
         SHAPE_N, kNumSharedExperts, kNumRows, kNumKSplits, kNumCachedDuplicates,
         kHasImageBias, kHasMask, kHasFixedRouting,
-        kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting, asc_get_vf_len(), kNumTopk};
+        kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting, asc_get_vf_len(), kNumTopk,
+        kNumSelectable, kNumSink};
     constexpr uint32_t kControlWidth = kNumTopk + kNumSharedExperts <= 8 and ub_layout.num_packed_rows == 8 ? 8 : 16;
     constexpr uint32_t kNumControlRows = 64 / kControlWidth;
     const auto rows = reinterpret_cast<__ubuf__ uint32_t*>(ub_layout.row_list);
@@ -876,7 +987,8 @@ __simd_vf__ inline void vf_route_packed(uint32_t token_idx, uint32_t num_rows, u
     const auto ub_map = reinterpret_cast<__ubuf__ int32_t*>(ub_layout.map);
     const auto ub_args = reinterpret_cast<__ubuf__ layout::GateArgs*>(ub_layout.args);
     const auto ub_bias = reinterpret_cast<__ubuf__ float*>(ub_layout.bias);
-    score<SHAPE_N, ub_layout.stride, kNumKSplits, (kNumRows >= 4 and kNumTopk <= 10) ? 2 : 1, true>(
+    score<SHAPE_N, ub_layout.stride, kNumKSplits, (kNumRows >= 4 and kNumTopk <= 10) ? 2 : 1, true,
+          kNumSelectable, kIdentityScore, kNumSink>(
         reinterpret_cast<__ubuf__ float*>(0), num_rows, ub_status, active_rows);
     asc_mem_bar(VST_VLD);
     #pragma clang loop unroll(full)
@@ -899,14 +1011,16 @@ __simd_vf__ inline void vf_route_packed(uint32_t token_idx, uint32_t num_rows, u
                     num_grouped_rows, row_list);
             } else if (kind == 2) {
                 gate_packed<SHAPE_N, kNumTopk, kNumSharedExperts, ub_layout.stride,
-                            kNumCachedDuplicates, kHasPhysicalMap, kHasUnmappedOutput, kControlWidth, true, true>(
+                            kNumCachedDuplicates, kHasPhysicalMap, kHasUnmappedOutput, kControlWidth, true, true,
+                            kNumSelectable, kNumSink, kIdentityScore, kSoftmaxWeights, kSinkJoinSoftmax>(
                     reinterpret_cast<__ubuf__ float*>(0), nullptr, false, ub_selected, ub_ranking, ub_map,
                     reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args, ub_status, token_idx,
                     num_grouped_rows, row_list, reinterpret_cast<__ubuf__ int32_t*>(ub_layout.fixed));
             } else {
                 const auto bias = kind == 1 ? ub_bias + ub_layout.stride : ub_bias;
                 gate_packed<SHAPE_N, kNumTopk, kNumSharedExperts, ub_layout.stride,
-                            kNumCachedDuplicates, kHasPhysicalMap, kHasUnmappedOutput, ub_layout.packed_width, true>(
+                            kNumCachedDuplicates, kHasPhysicalMap, kHasUnmappedOutput, ub_layout.packed_width, true, false,
+                            kNumSelectable, kNumSink, kIdentityScore, kSoftmaxWeights, kSinkJoinSoftmax>(
                     reinterpret_cast<__ubuf__ float*>(0), bias, kHasBias or kind == 1, ub_selected, ub_ranking, ub_map,
                     reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args, ub_status, token_idx,
                     num_grouped_rows, row_list);
@@ -973,18 +1087,23 @@ __simd_vf__ inline void vf_classify(uint32_t num_rows) {
     }
 }
 
-template <uint32_t SHAPE_N, uint32_t kStride, uint32_t kNumKSplits, uint32_t kUnroll>
+template <uint32_t SHAPE_N, uint32_t kStride, uint32_t kNumKSplits, uint32_t kUnroll,
+          uint32_t kNumSelectable = SHAPE_N, bool kIdentityScore = false, uint32_t kNumSink = 0>
 __simd_vf__ inline void vf_score(__ubuf__ float* values, uint32_t num_rows, __ubuf__ uint32_t* status) {
-    score<SHAPE_N, kStride, kNumKSplits, kUnroll>(values, num_rows, status);
+    score<SHAPE_N, kStride, kNumKSplits, kUnroll, false, kNumSelectable, kIdentityScore, kNumSink>(
+        values, num_rows, status);
 }
 
 template <uint32_t SHAPE_N, uint32_t kNumTopk, uint32_t kNumShared, uint32_t kStride, uint32_t kNumCached,
-          bool kHasPhysicalMap, bool kHasUnmappedOutput, uint32_t kWidth>
+          bool kHasPhysicalMap, bool kHasUnmappedOutput, uint32_t kWidth,
+          uint32_t kNumSelectable = SHAPE_N, uint32_t kNumSink = 0,
+          bool kIdentityScore = false, bool kSoftmaxWeights = false, bool kSinkJoinSoftmax = true>
 __simd_vf__ inline void vf_gate_packed(
     __ubuf__ float* scores, __ubuf__ float* bias, bool has_bias, __ubuf__ int32_t* output,
     __ubuf__ float* ranking, __ubuf__ int32_t* map, __ubuf__ uint32_t* counts,
     __ubuf__ layout::GateArgs* args, __ubuf__ uint32_t* status, uint32_t token_idx, uint32_t num_rows) {
-    gate_packed<SHAPE_N, kNumTopk, kNumShared, kStride, kNumCached, kHasPhysicalMap, kHasUnmappedOutput, kWidth>(
+    gate_packed<SHAPE_N, kNumTopk, kNumShared, kStride, kNumCached, kHasPhysicalMap, kHasUnmappedOutput, kWidth,
+                false, false, kNumSelectable, kNumSink, kIdentityScore, kSoftmaxWeights, kSinkJoinSoftmax>(
         scores, bias, has_bias, output, ranking, map, counts, args, status, token_idx, num_rows, nullptr);
 }
 
