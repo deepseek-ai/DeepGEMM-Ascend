@@ -171,6 +171,8 @@ __global__ __mix__(1, kDirectStore ? 0 : 2) void bf16_gemm_impl(
             last_m_idx = m_idx;
             last_n_idx = n_idx;
         }
+        wait_flags<PIPE_MTE1, PIPE_MTE2, kNumL1Stages>();
+        wait_flags<PIPE_M, PIPE_MTE1, kNumL0Stages>();
     } else {
         if constexpr (kDirectStore) return;
         if constexpr (is_k_grouped && !kWithAccumulation)
