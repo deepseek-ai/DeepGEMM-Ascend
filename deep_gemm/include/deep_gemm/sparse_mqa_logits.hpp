@@ -161,7 +161,8 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
         asc_set_mmad_direction_n();
         const gm_ptr<qk_dtype_t, Major::K> q_t(q.stride_outer, q.addr, q.stride_batch);
         const gm_ptr<int16_t> sf_q_t(kSFPairs, reinterpret_cast<uintptr_t>(sf_q));
-        set_flags<PIPE_M, PIPE_MTE1, 2>();
+        constexpr uint32_t kNumL0Events = 2;
+        set_flags<PIPE_M, PIPE_MTE1, kNumL0Events>();
         set_flags<PIPE_MTE1, PIPE_MTE2, kNumMMAsPerQBlock>();
         for (uint32_t sub_idx = 0; sub_idx < 2; ++ sub_idx)
             for (uint32_t stage_idx = 0; stage_idx < kNumKVStages; ++ stage_idx)
@@ -237,6 +238,11 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
             for (uint32_t mma_idx = 0; mma_idx < num_mmas; ++ mma_idx)
                 asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(mma_idx));
         }
+        wait_flags<PIPE_M, PIPE_MTE1, kNumL0Events>();
+        wait_flags<PIPE_MTE1, PIPE_MTE2, kNumMMAsPerQBlock>();
+        constexpr uint8_t kNumAivSubblocks = 2;
+        for (uint8_t sub_idx = 0; sub_idx < kNumAivSubblocks; ++sub_idx)
+            wait_intra_blocks<PIPE_FIX, kNumScoreStages>(sub_idx);
     } else {
         const uint32_t aiv_idx = get_subblockid();
         set_intra_blocks<PIPE_V, kNumScoreStages>(aiv_idx);
@@ -410,6 +416,9 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
         }
         for (uint32_t stage_idx = 0; stage_idx < kNumKVStages; ++ stage_idx)
             wait_intra_block(PIPE_MTE3, aiv_idx, 4);
+        wait_flags<PIPE_MTE3, PIPE_V, kNumLogitsStages>();
+        wait_flags<PIPE_V, PIPE_MTE2, kNumWeightStages>();
+        wait_flags<PIPE_MTE3, PIPE_MTE2, kNumGatherStages, kGatherEventBase>();
     }
 }
 
