@@ -357,6 +357,10 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
         }
         if constexpr (!kFirst)
             wait_flags<PIPE_MTE1, PIPE_MTE2, 2>();
+        wait_flags<PIPE_M, PIPE_MTE1, kNumL0BStages>();
+        constexpr uint8_t kNumAivSubblocks = 2;
+        for (uint8_t owner = 0; owner < kNumAivSubblocks; ++owner)
+            wait_intra_blocks<PIPE_FIX, kNumScoreStages>(owner);
         set_intra_block(PIPE_FIX, 0, kFinishFlag);
         set_intra_block(PIPE_FIX, 1, kFinishFlag);
     } else {
@@ -503,6 +507,13 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
             wait_flags<PIPE_MTE3, PIPE_V, 2>();
         }
         wait_intra_block(PIPE_MTE3, aiv_idx, kFinishFlag);
+        if constexpr (kFirst) {
+            // The producer has finished. Consume only the KV stages assigned to this AIV.
+            for (uint32_t stage = 0; stage < kNumKVStages; ++stage) {
+                if (((stage ^ 1u) & 1u) == aiv_idx)
+                    wait_intra_block(PIPE_MTE3, aiv_idx, kNumScoreStages + stage);
+            }
+        }
     }
 }
 
