@@ -265,6 +265,9 @@ __global__ __mix__(1, kDirectStore ? 0 : 2) void fp8_gemm_impl(
             last_sfa = sfa.addr;
             last_sfb = sfb.addr;
         }
+        wait_flags<PIPE_M, PIPE_MTE1, kNumL0Stages>();
+        wait_flags<PIPE_MTE1, PIPE_MTE2, kNumL1Stages, kL1EventBase>();
+        wait_flags<PIPE_MTE1, PIPE_MTE2, kNumL1SFStages, kSFEventBase>();
     } else {
         if constexpr (kDirectStore) return;
         if constexpr (is_k_grouped && !kWithAccumulation)
