@@ -24,8 +24,8 @@ class CoreConfigTest(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch.dict(sys.modules, {'torch': torch, 'torch.distributed': dist,
                                  '_mega_moe_core_test': package}).start()
-        source = Path(__file__).resolve().parents[1] / 'deep_gemm/mega/__init__.py'
-        spec = importlib.util.spec_from_file_location('_mega_moe_core_test.mega', source)
+        source = Path(__file__).resolve().parents[1] / 'deep_gemm/mega/inference.py'
+        spec = importlib.util.spec_from_file_location('_mega_moe_core_test.mega.inference', source)
         self.mega = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.mega)
         self.group = SimpleNamespace(size=lambda: 8, rank=lambda: 0)
@@ -61,6 +61,15 @@ class CoreConfigTest(unittest.TestCase):
             with self.subTest(num_sms=count), self.assertRaises(ValueError):
                 self.create_buffer(num_sms=count)
         self.native.get_symm_buffer_size_for_mega_moe.assert_not_called()
+
+    def test_new_optional_arguments_reach_native_api(self):
+        buffer = self.create_buffer(num_sms=28)
+        weight = object()
+        self.mega.fp8_fp4_mega_moe(
+            object(), (object(), object()), (object(), object()), buffer,
+            rms_weight=weight, rms_eps=1e-6, low_latency=True)
+        self.assertEqual(self.native.fp8_fp4_mega_moe.call_args.args[-4:],
+                         (weight, 1e-6, True, 28))
 
     def test_core_count_is_read_only(self):
         buffer = self.create_buffer(num_sms=28)
