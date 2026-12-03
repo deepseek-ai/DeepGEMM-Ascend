@@ -322,7 +322,8 @@ def benchmark_o_proj(case: dict) -> None:
     fill_fp8_pair(case['x'], 2026)
     prof = bench_msprof(
         partial(deep_gemm.experimental.v41f_wv_o_proj, **case),
-        kernel_names='v41f_wv_o_proj_kernel',
+        # Both the original 32-core and the 28/36-core kernel share this prefix.
+        kernel_names='v41f_wv_o_proj',
         flush_l2=True,
         backend='persistent',
     )
