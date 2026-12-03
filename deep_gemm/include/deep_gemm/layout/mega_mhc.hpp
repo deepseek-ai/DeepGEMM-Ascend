@@ -17,16 +17,22 @@ constexpr uint32_t BLOCK_K = 512;
 constexpr uint32_t MAD_K = 64;
 constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
 constexpr uint32_t BLOCK_H = BLOCK_K / kNumRoutes;
-constexpr uint32_t kNumKSplits = 8;
+// One mixed block owns an AIC and two AIVs. Each K split must contain a
+// whole number of mixed blocks and cover an integral number of BLOCK_K tiles.
+struct CoreGeometry {
+    uint32_t num_ai_cores;
 
-// Split-K partitions
-static_assert(kNumKSplits > 0 && kNumAICores >= kNumKSplits && kNumAICores % kNumKSplits == 0);
-constexpr uint32_t kNumAIVCores = kNumAICores * kNumSubAIVs;
-constexpr uint32_t kNumAICoresPerSplit = kNumAICores / kNumKSplits;
-
-// Fixed Prenorm L0C residency budget per AIC, independent of the M block size
-constexpr uint32_t kNumPrenormL0CBytes = 32 * 1024;
-constexpr uint32_t kNumTokensPerChunk = kNumPrenormL0CBytes / (BLOCK_N * sizeof(float)) * kNumAICoresPerSplit;
+    constexpr __aicore__ bool supported() const {
+        return num_ai_cores == 28 or num_ai_cores == 32 or num_ai_cores == 36;
+    }
+    constexpr __aicore__ uint32_t num_k_splits() const { return num_ai_cores == 32 ? 8 : 4; }
+    constexpr __aicore__ uint32_t cores_per_split() const { return num_ai_cores / num_k_splits(); }
+    constexpr __aicore__ uint32_t num_aivs() const { return num_ai_cores * kNumSubAIVs; }
+    constexpr __aicore__ uint32_t tokens_per_chunk() const {
+        // 32 KiB of resident Prenorm L0C per AIC.
+        return (32 * 1024 / (BLOCK_N * sizeof(float))) * cores_per_split();
+    }
+};
 
 // Host/device argument packs for the Mix and Norm/Quant consumers
 struct MixArgs {
@@ -111,7 +117,7 @@ constexpr __aicore__ uint32_t get_sqr_sum_m_stride_bytes() {
 
 // Prenorm [ceil(M/64), splits, 64, N], then HC [ceil(M/64), splits, 64]
 // RMS reserves the same capacity as HC, packed into smaller M groups by the kernel
-template <uint32_t SHAPE_N, uint32_t kNumKSplits>
+template <uint32_t SHAPE_N>
 struct MegaHCWorkspaceLayout {
     const uint64_t num_rows;
     const WorkspaceBuffer prenorm{0, num_rows * SHAPE_N};
@@ -119,8 +125,8 @@ struct MegaHCWorkspaceLayout {
     const WorkspaceBuffer rms_sqr_sum{hc_sqr_sum.offset + hc_sqr_sum.num_elements, num_rows};
     const uint64_t num_bytes = (rms_sqr_sum.offset + rms_sqr_sum.num_elements) * sizeof(float);
 
-    constexpr __aicore__ explicit MegaHCWorkspaceLayout(uint32_t shape_m)
-        : num_rows(((uint64_t(shape_m) + kWorkspaceBlockM - 1) / kWorkspaceBlockM) * kNumKSplits * kWorkspaceBlockM) {}
+    constexpr __aicore__ MegaHCWorkspaceLayout(uint32_t shape_m, uint32_t num_k_splits)
+        : num_rows(((uint64_t(shape_m) + kWorkspaceBlockM - 1) / kWorkspaceBlockM) * num_k_splits * kWorkspaceBlockM) {}
 };
 
 } // namespace deep_gemm::layout::mega_mhc

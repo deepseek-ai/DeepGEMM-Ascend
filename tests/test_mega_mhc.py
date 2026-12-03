@@ -262,7 +262,7 @@ def test_mega_mhc_api_contract(device: str = 'npu') -> None:
     old_num_sms, old_dry_run = deep_gemm.get_num_sms(), deep_gemm._C.get_dry_run()
     try:
         deep_gemm.set_num_sms(16)
-        expect_error(inputs, outputs, 'num_ai_cores == kNumAICores')
+        expect_error(inputs, outputs, 'Mega mHC supports 28, 32 or 36 AI cores')
         deep_gemm.set_num_sms(old_num_sms)
         for tensor in logical_outputs(outputs).values():
             (tensor.view(torch.uint8) if tensor.dtype == torch.float8_e4m3fn else tensor).fill_(1)

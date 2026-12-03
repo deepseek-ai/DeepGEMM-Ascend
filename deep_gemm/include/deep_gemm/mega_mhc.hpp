@@ -9,12 +9,18 @@ namespace deep_gemm::mega_mhc {
 using namespace layout::mega_mhc;
 
 template <
-    uint32_t SHAPE_K, uint32_t NORM_BLOCK_H, uint32_t kNumL1CoeffStages,
+    uint32_t kCores, uint32_t SHAPE_K, uint32_t NORM_BLOCK_H, uint32_t kNumL1CoeffStages,
     bool kIsSFRowMajor = false, bool kStoreBF16 = true, bool kStoreFP8 = true,
     uint32_t kEpilogueBlockM = 16, bool kMixOnTailAIVs = false,
     uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false
 >
 __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
+    constexpr CoreGeometry geometry{kCores};
+    static_assert(geometry.supported() and kCores % geometry.num_k_splits() == 0);
+    constexpr uint32_t kNumKSplits = geometry.num_k_splits();
+    constexpr uint32_t kNumAICoresPerSplit = geometry.cores_per_split();
+    constexpr uint32_t kNumAIVCores = geometry.num_aivs();
+    constexpr uint32_t kNumTokensPerChunk = geometry.tokens_per_chunk();
     static_assert(BLOCK_M == 16 or BLOCK_M == 32);
     static_assert(kEpilogueBlockM == 8 or kEpilogueBlockM == 16);
     constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
@@ -98,7 +104,7 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
     constexpr uint32_t kFFTSChunkFlagOffset = 0;
 
     // Workspace for Prenorm partials and HC/RMS square sums
-    const MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits> workspace_layout(shape_m);
+    const MegaHCWorkspaceLayout<kNumHCOutputs> workspace_layout(shape_m, kNumKSplits);
     const gm_ptr<float> gm_prenorm(kNumHCOutputs, reinterpret_cast<uintptr_t>(workspace_layout.prenorm.get_ptr(workspace)));
     const gm_ptr<float> gm_sqr_sum(1, reinterpret_cast<uintptr_t>(workspace_layout.hc_sqr_sum.get_ptr(workspace)));
     const gm_ptr<float> gm_rms_sqr_sum(1, reinterpret_cast<uintptr_t>(workspace_layout.rms_sqr_sum.get_ptr(workspace)));
@@ -474,7 +480,6 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
 
         constexpr uint32_t kNumMainStepsBeforeNorm = 4;
         constexpr uint32_t kSqrSumMStride = kNumAICoresPerSplit * BLOCK_M;
-        constexpr uint32_t kSqrSumGMStride = get_sqr_sum_m_stride_bytes<kNumKSplits, kSqrSumMStride>();
 
         // RMS groups contain whole producer stores and whole epilogue tasks
         constexpr uint32_t kRMSSqrSumBlockM = kEpilogueBlockM > SUB_BLOCK_M ? kEpilogueBlockM : SUB_BLOCK_M;
@@ -755,15 +760,28 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
             if (num_sqr_sum_m_blocks > 0) {
                 asc_unlock(PIPE_V, kUBSqrSumBufOffset);
                 asc_lock(PIPE_MTE3, kUBSqrSumBufOffset);
-                const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, SUB_BLOCK_M>(sub_m_idx, k_split_idx);
-                asc_copy_ub2gm_align(gm_sqr_sum.index(workspace_m_idx, 0).ptr(), ub_hc_sqr_sum.ptr(), num_sqr_sum_m_blocks,
-                                     SUB_BLOCK_M * sizeof(float), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
-                                     kSqrSumGMStride, ub_hc_sqr_sum.size_per_stage());
+                // Odd-sized AIC groups (7 or 9) can cross a 64-row HC workspace
+                // tile between two local M blocks. Only use a strided DMA when
+                // every iteration starts at the same row within its tile.
+                if constexpr (kSqrSumMStride % kWorkspaceBlockM == 0) {
+                    const auto dst = get_workspace_m_idx<kNumKSplits, SUB_BLOCK_M>(sub_m_idx, k_split_idx);
+                    asc_copy_ub2gm_align(gm_sqr_sum.index(dst, 0).ptr(), ub_hc_sqr_sum.ptr(), num_sqr_sum_m_blocks,
+                                         SUB_BLOCK_M * sizeof(float), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                         kSqrSumMStride * kNumKSplits * sizeof(float), ub_hc_sqr_sum.size_per_stage());
+                } else {
+                    for (uint32_t j = 0; j < num_sqr_sum_m_blocks; ++ j) {
+                        const auto row = sub_m_idx + j * kSqrSumMStride;
+                        const auto dst = get_workspace_m_idx<kNumKSplits, SUB_BLOCK_M>(row, k_split_idx);
+                        asc_copy_ub2gm_align(gm_sqr_sum.index(dst, 0).ptr(), ub_hc_sqr_sum[j].ptr(), 1,
+                                             SUB_BLOCK_M * sizeof(float), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                             SUB_BLOCK_M * sizeof(float), ub_hc_sqr_sum.size_per_stage());
+                    }
+                }
                 const uint64_t rms_workspace_m_idx =
                     sub_m_idx / kRMSSqrSumBlockM * kRMSSqrSumBlockM * kNumKSplits + k_split_idx * kRMSSqrSumBlockM + sub_m_idx % kRMSSqrSumBlockM;
                 asc_copy_ub2gm_align(gm_rms_sqr_sum.index(rms_workspace_m_idx, 0).ptr(), ub_rms_sqr_sum.ptr(), num_sqr_sum_m_blocks,
                                      SUB_BLOCK_M * sizeof(float), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
-                                     kSqrSumGMStride, ub_rms_sqr_sum.size_per_stage());
+                                     kSqrSumMStride * kNumKSplits * sizeof(float), ub_rms_sqr_sum.size_per_stage());
             }
 
             // Norm needs only AIV Y/statistics; final Prenorm FIX can overlap its drain

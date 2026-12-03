@@ -161,6 +161,7 @@ static void mega_mhc(const torch::Tensor& x,
 }
 
 static void register_apis(pybind11::module_& m) {
+    m.attr("_mega_mhc_supported_ai_cores") = pybind11::make_tuple(28, 32, 36);
     m.def("mega_mhc",
           &mega_mhc,
           py::arg("x"),
