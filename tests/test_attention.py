@@ -270,6 +270,40 @@ def test_mqa_logits(case_specs, skip_prof: bool, *, num_heads, use_fp4, head_dim
     print()
 
 
+def test_mqa_logits_empty_ranges() -> None:
+    # 64 queries with H=32 span 4 Q-blocks (16 queries/block):
+    # block 0: inverted empty bounds (would underflow end - kv_token_base)
+    # block 1: non-8-aligned equal bounds (empty, ks == ke = 19)
+    # block 2: mixed empty and non-empty rows within the same Q-block
+    # block 3: out-of-range empty rows clamped to seq_len_kv mixed with a valid row
+    seq_len, seq_len_kv, num_heads, head_dim = 64, 1024, 32, 128
+    starts = [512] * 16 + [19] * 16 + [0, 256, 300, 1024, 128, 640] + [128] * 10 + [1200] * 15 + [0]
+    ends = [0] * 16 + [19] * 16 + [0, 256, 200, 1024, 384, 1024] + [384] * 10 + [1500] * 15 + [64]
+    cu_seq_len_k_start = torch.tensor(starts, device='npu', dtype=torch.int32)
+    cu_seq_len_k_end = torch.tensor(ends, device='npu', dtype=torch.int32)
+    max_seqlen_k = max(max(0, e - s) for s, e in zip(starts, ends))
+
+    q_bf16 = torch.randn((seq_len, num_heads, head_dim), device='npu', dtype=torch.bfloat16)
+    kv_bf16 = torch.randn((seq_len_kv, head_dim), device='npu', dtype=torch.bfloat16)
+    weights = torch.randn((seq_len, num_heads), device='npu', dtype=torch.bfloat16)
+    for use_fp4 in (False, True):
+        q, q_sf, q_ref = quantize_mqa_tensor(q_bf16, use_fp4)
+        kv, kv_sf, kv_ref = quantize_mqa_tensor(kv_bf16, use_fp4)
+        ref = ref_mqa_logits(q_ref, kv_ref, weights, cu_seq_len_k_start, cu_seq_len_k_end).to(torch.bfloat16)
+        kernel_out = deep_gemm.fp8_fp4_mqa_logits(
+            (q, q_sf), (kv, kv_sf), weights, cu_seq_len_k_start, cu_seq_len_k_end, max_seqlen_k)
+        out = torch.full((seq_len, seq_len_kv), float('-inf'), device='npu', dtype=torch.bfloat16)
+        for i, (s, e) in enumerate(zip(starts, ends)):
+            cs, ce = min(s, seq_len_kv), min(e, seq_len_kv)
+            if ce > cs:
+                out[i, cs:ce] = kernel_out[i, :ce - cs]
+        ref_neginf = torch.isinf(ref.float()) & (ref.float() < 0)
+        assert torch.equal(torch.isinf(out.float()) & (out.float() < 0), ref_neginf), 'empty-range -inf mask mismatch'
+        diff = calc_diff(out.masked_fill(ref_neginf, 0).float(), ref.masked_fill(ref_neginf, 0).float())
+        assert diff < 5e-4, f'empty-range MQA logits diff {diff:.3e} exceeds 5.0e-4'
+        print(f' > {"FP4" if use_fp4 else "FP8"} empty/mixed KV ranges: OK')
+
+
 def test_mqa_logits_boundaries() -> None:
     full_seq_len, head_dim = 32, 128
     cases = []
@@ -291,6 +325,7 @@ def test_mqa_logits_boundaries() -> None:
     print('Testing MQA logits boundaries:')
     compile_mqa_kernels(run_all)
     run_all()
+    test_mqa_logits_empty_ranges()
     print()
 
 
