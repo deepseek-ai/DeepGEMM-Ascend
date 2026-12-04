@@ -332,9 +332,11 @@ __aicore__ inline void mqa_logits_core_impl(
                     if constexpr (kIsPaged) {
                         if (kv_idx < scheduler.context_lens[row])
                             return true;
-                    } else if (kv_idx < scheduler.cu_seq_len_k_end[row] and
-                               scheduler.cu_seq_len_k_start[row] < kv_end) {
-                        return true;
+                    } else {
+                        const uint32_t row_start = scheduler.cu_seq_len_k_start[row];
+                        const uint32_t row_end = scheduler.cu_seq_len_k_end[row];
+                        if (row_start < row_end and kv_idx < row_end and row_start < kv_end)
+                            return true;
                     }
                 }
                 return false;
@@ -713,9 +715,12 @@ __aicore__ inline void mqa_logits_core_impl(
                 for (uint32_t tile_idx = 0; tile_idx < (drain ? 1u : num_tiles); ++ tile_idx) {
                     if (!drain) {
                         bool active = false;
-                        for (uint32_t q_token_idx = tile_idx * kNumQTokensPerTile; q_token_idx < min(num_q_tokens, tile_idx * kNumQTokensPerTile + kNumQTokensPerTile); ++ q_token_idx)
-                            active |= kv_idx < scheduler.get_kv_token_end(q_base + q_token_idx)
-                                and scheduler.get_kv_token_begin(q_base + q_token_idx) < kv_idx + actual_kv;
+                        for (uint32_t q_token_idx = tile_idx * kNumQTokensPerTile; q_token_idx < min(num_q_tokens, tile_idx * kNumQTokensPerTile + kNumQTokensPerTile); ++ q_token_idx) {
+                            const uint32_t row = q_base + q_token_idx;
+                            const uint32_t row_start = scheduler.get_kv_token_begin(row);
+                            const uint32_t row_end = scheduler.get_kv_token_end(row);
+                            active |= row_start < row_end and kv_idx < row_end and row_start < kv_idx + actual_kv;
+                        }
                         if (!active)
                             continue;
 
