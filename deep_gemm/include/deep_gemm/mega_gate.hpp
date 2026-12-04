@@ -233,11 +233,12 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                             copy_ub_to_gm(d.ptr() + row_offset * d.stride_outer, ub_stage,
                                           layout::kFixChunkHalfRows, actual_n,
                                           uint64_t(d.stride_outer) * sizeof(float));
-                            set_intra_block(PIPE_MTE3, 0, layout::kChunkAckFlag + parity);
+                            if (chunk + 2 < num_chunks)
+                                set_intra_block(PIPE_MTE3, aiv_id, layout::kChunkAckFlag + parity);
                         }
                     }
                 }
-                set_intra_block(PIPE_MTE3, 0, layout::kStoreDoneFlag);
+                set_intra_block(PIPE_MTE3, aiv_id, layout::kStoreDoneFlag);
             }
             // Only complete swizzle groups are readable before the final wave.
             const uint32_t begin_token_idx = scheduler.get_num_published_tokens(wave_idx * kNumAICores);
