@@ -109,14 +109,21 @@ static std::optional<GemmDesc> get_gemm_desc(
         DJ_HOST_ASSERT(c->dim() == 2 && c->size(0) == (with_bias ? 1 : m) && c->size(1) == n,
                        "C must match D's pointer and shape for accumulation, or be a separate [1, N] bias");
         DJ_HOST_ASSERT(c->device() == d.device(), "C and D must be on the same device");
+    } else if (c.has_value()) {
+        DJ_HOST_ASSERT(c->sizes() == d.sizes(), "C must match D's shape for accumulation");
+        DJ_HOST_ASSERT(c->device() == d.device(), "C and D must be on the same device");
     }
     if (with_bias) {
         DJ_HOST_ASSERT(c->is_contiguous(), "Bias must be contiguous");
         DJ_HOST_ASSERT(dynamic_cast<const AlphaEpilogue*>(epilogue_class.get()) == nullptr,
                        "alpha and bias cannot be used together");
     }
-    if (gemm_early_return(m, n, k, d, c, epilogue_class->get_output_sf(), with_bias)) {
+    if (gemm_early_return(m, n, k, d, c, epilogue_class->get_output_sf(), with_bias) ||
+        (gemm_type == GemmType::KGroupedContiguousWithPsumLayout && g == 0)) {
         return std::nullopt;
+    }
+    if (gemm_type == GemmType::MGroupedContiguousWithPsumLayout) {
+        DJ_HOST_ASSERT(g > 0, "M-grouped GEMM with non-empty M requires num_groups > 0");
     }
 
     if (with_bias)
@@ -367,7 +374,7 @@ static void k_grouped_fp8_gemm_tn_contiguous(
     DJ_HOST_ASSERT(a.scalar_type() == torch::kFloat8_e4m3fn or a.scalar_type() == kPackedFP4);
     DJ_HOST_ASSERT(b.scalar_type() == torch::kFloat8_e4m3fn or b.scalar_type() == kPackedFP4);
     DJ_HOST_ASSERT(use_psum_layout == true);
-    auto expected_k = expected_k_from_ks(ks_cpu, k / g);
+    auto expected_k = expected_k_from_ks(ks_cpu, g > 0 ? k / g : 0u);
     auto maybe_desc = get_gemm_desc(
         GemmType::KGroupedContiguousWithPsumLayout,
         a, b, d, c, resolve_epilogue_class(epilogue_class, c, d), sfa_in, sfb_in,
@@ -530,7 +537,7 @@ static void k_grouped_bf16_gemm_tn_contiguous(
     DJ_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 or d.scalar_type() == torch::kFloat);
     DJ_HOST_ASSERT(use_psum_layout == true);
 
-    auto expected_k = expected_k_from_ks(ks_cpu, k / g);
+    auto expected_k = expected_k_from_ks(ks_cpu, g > 0 ? k / g : 0u);
     auto maybe_desc = get_gemm_desc(
         GemmType::KGroupedContiguousWithPsumLayout,
         a, b, d, c, resolve_epilogue_class(epilogue_class, c, d),
