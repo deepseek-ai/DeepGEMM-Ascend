@@ -29,27 +29,32 @@ struct MQALogitsScheduler {
         num_heads(num_heads) {}
 
     __aicore__ bool next_q_block(uint32_t& q_block_idx, uint32_t& kv_token_base, uint32_t& num_kv_splits) {
-        if (current_q_block_idx >= num_q_blocks)
-            return false;
+        while (current_q_block_idx < num_q_blocks) {
+            // TODO: Consider metadata-based partitioning by issued MAD/FIX work for uneven CP KV ranges.
+            q_block_idx = current_q_block_idx;
+            current_q_block_idx += kNumCores;
 
-        // TODO: Consider metadata-based partitioning by issued MAD/FIX work for uneven CP KV ranges.
-        q_block_idx = current_q_block_idx;
-        current_q_block_idx += kNumCores;
-
-        uint32_t start = 0xffffffffu;
-        uint32_t end = 0;
-        const uint32_t q_base = q_block_idx * kNumQTokensPerBlock;
-        for (uint32_t q_idx = 0; q_idx < kNumQTokensPerBlock; ++q_idx) {
-            const uint32_t row_idx = min(q_base + q_idx, num_q_tokens - 1);
-            const uint32_t row_start = min(cu_seq_len_k_start[row_idx], num_kv_tokens);
-            const uint32_t row_end = min(cu_seq_len_k_end[row_idx], num_kv_tokens);
-            start = min(start, row_start);
-            end = max(end, row_end);
+            uint32_t start = 0xffffffffu;
+            uint32_t end = 0;
+            const uint32_t q_base = get_q_base(q_block_idx);
+            const uint32_t num_rows = get_num_q_tokens_in_block(q_block_idx);
+            for (uint32_t q_idx = 0; q_idx < num_rows; ++q_idx) {
+                const uint32_t row_idx = q_base + q_idx;
+                const uint32_t row_start = min(cu_seq_len_k_start[row_idx], num_kv_tokens);
+                const uint32_t row_end = min(cu_seq_len_k_end[row_idx], num_kv_tokens);
+                if (row_start >= row_end)
+                    continue;
+                start = min(start, row_start);
+                end = max(end, row_end);
+            }
+            if (start >= end)
+                continue;
+            block_kv_end = end;
+            kv_token_base = start / 8 * 8;
+            num_kv_splits = ceil_div(end - kv_token_base, SPLIT_KV);
+            return true;
         }
-        block_kv_end = end;
-        kv_token_base = start / 8 * 8;
-        num_kv_splits = ceil_div(end - kv_token_base, SPLIT_KV);
-        return true;
+        return false;
     }
 
     __aicore__ uint32_t get_q_base(uint32_t q_block_idx) const {
