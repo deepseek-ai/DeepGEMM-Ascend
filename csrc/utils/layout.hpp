@@ -58,7 +58,7 @@ static bool gemm_early_return(const int& m, const int& n, const int& k,
         return true;
 
     DJ_HOST_ASSERT(not sfd.has_value() or not c.has_value());
-    const bool is_cd_same = c.has_value() and not d.is_meta() and c->data_ptr() == d.data_ptr();
+    const bool is_cd_same = c.has_value() and ((d.is_meta() or d.numel() == 0) ? c->is_alias_of(d) : c->data_ptr() == d.data_ptr());
     if (is_cd_same)
         DJ_HOST_ASSERT(c->sizes() == d.sizes() and c->strides() == d.strides());
 
