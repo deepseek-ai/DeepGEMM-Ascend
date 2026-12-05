@@ -111,6 +111,7 @@ struct CombineReduceState {
     uint32_t token_idx, channel_idx = 0, stage_idx = 0;
     uint32_t num_remaining_tokens;
 
+    uint32_t shared_ready_groups = 0;
     bool shared_output_ready = false;
     uint32_t blocking_rank_idx = 0;
     uint64_t combine_ready_prefix[kWorkspace.config.num_ranks]{};
@@ -143,8 +144,8 @@ __aicore__ constexpr uint32_t final_reduce_stages() {
 }
 
 // True once all output chunks are issued; when kPreloadStages > 0, preloads ready routes across UB stages
-template <const auto& kWorkspace, bool kRMSNorm, bool kFinalCombine = false, uint32_t kPreloadStages = 0,
-          typename rmsnorm_type = bfloat16_t, typename slot_t = void>
+template <const auto& kWorkspace, bool kRMSNorm, bool kLowLatency, bool kFinalCombine = false,
+          uint32_t kPreloadStages = 0, typename rmsnorm_type = bfloat16_t, typename slot_t = void>
 __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                               uint32_t num_tokens, CombineReduceState<kWorkspace>& state,
                                               const ub_ptr<bfloat16_t>& ub_reduce_inputs, float rms_eps,
@@ -218,8 +219,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
         return false;
     };
 
-    // Check shared Linear2 completion before reducing tokens
-    if (kHasSharedExperts and state.num_remaining_tokens > 0 and not state.shared_output_ready)
+    const bool use_shared_groups = kHasSharedExperts and sched::split_shared_l2<kLowLatency>(num_tokens);
+    // Small batches and low-latency kernels retain the single ready slot.
+    if (kHasSharedExperts and not use_shared_groups and state.num_remaining_tokens > 0 and not state.shared_output_ready)
         state.shared_output_ready = comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready, 0,
             min(ceil_div(num_tokens, BLOCK_M) * kConfig.get_num_linear2_n_blocks(), kNumAICores));
 
@@ -256,7 +258,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
         return state.num_remaining_tokens == 0;
     }
 
-    if (kHasSharedExperts and state.num_remaining_tokens > 0 and not state.shared_output_ready)
+    if (kHasSharedExperts and not use_shared_groups and state.num_remaining_tokens > 0 and not state.shared_output_ready)
         return false;
 
     while (state.num_remaining_tokens > 0) {
@@ -272,6 +274,25 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             const uint32_t next_pending_token_idx = (word_idx * state.kNumBitsPerWord + next_bit_idx) * kNumAIVs + token_idx % kNumAIVs;
             state.token_idx = next_pending_token_idx < num_tokens ? next_pending_token_idx : token_idx % kNumAIVs;
             continue;
+        }
+
+        if (use_shared_groups and not state.shared_output_ready and state.channel_idx == 0) {
+            const uint32_t token_group = token_idx / (sched::kSharedL2GroupBlocks * BLOCK_M);
+            if (token_group >= state.shared_ready_groups) {
+                const uint32_t group = state.shared_ready_groups;
+                const uint32_t blocks = ceil_div(num_tokens, BLOCK_M);
+                const uint32_t end = sched::shared_l2_group_end(group, blocks);
+                const uint32_t group_blocks = end - group * sched::kSharedL2GroupBlocks;
+                const uint32_t completions = min(group_blocks * kConfig.get_num_linear2_n_blocks(), kNumAICores);
+                if (comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready, group, completions)) {
+                    ++state.shared_ready_groups;
+                    state.shared_output_ready = end == blocks;
+                }
+                if (token_group >= state.shared_ready_groups) {
+                    state.token_idx = next_token_idx;
+                    return false;
+                }
+            }
         }
 
         // Reuse first-chunk validity checks when loading the inputs.
@@ -361,7 +382,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     struct { uint32_t tok = ~0u, valid = 0, pending = 0, meta[kConfig.num_topk]{}; } slots[kPreloadStages ? kPreloadStages : 1]{};
     comm::wait_until([&]() __aicore__ {
         const uint32_t prev_rem = reduce.num_remaining_tokens;
-        const bool reduce_done = advance_combine_reduce<kWorkspace, kRMSNorm, true, kPreloadStages>(
+        const bool reduce_done = advance_combine_reduce<kWorkspace, kRMSNorm, kLowLatency, true, kPreloadStages>(
             buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, ~0u, slots);
         if (poll_epilogue() and reduce_done)
             return true;
@@ -476,7 +497,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
             nz_stage_idx = (nz_stage_idx + 1) % kNumNZStages;
             l1b_stage_idx = (l1b_stage_idx + 1) % kNumL1BStages;
             if constexpr (not kLowLatency)
-                advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, 1);
+                advance_combine_reduce<kWorkspace, kRMSNorm, kLowLatency>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, 1);
         }
     }
 }
@@ -1060,16 +1081,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         ++ epi.num_completed_gemms;
 
-        // Shared Linear2 counts each active core once in slot 0
         if (is_linear1) {
             publish_block_progress(layout::kLinear1Ready, (is_shared ? 0 : num_shared_m_blocks) + pool_block_idx);
         } else if (not is_shared) {
             publish_block_progress(layout::kLinear2Ready, num_shared_m_blocks + pool_block_idx);
         } else {
+            // Signal once per core, after its last FIX store for the group.
+            // Shared groups occupy the slots reserved ahead of routed blocks.
+            const bool use_shared_groups = sched::split_shared_l2<kLowLatency>(num_tokens);
+            const uint32_t group = use_shared_groups ? pool_block_idx / sched::kSharedL2GroupBlocks : 0;
+            const uint32_t end = use_shared_groups ? sched::shared_l2_group_end(group, num_shared_m_blocks) : num_shared_m_blocks;
             const uint32_t local_n = num_n_blocks / kNumLocalityDomains;
             const uint32_t local_task_idx = pool_block_idx * local_n + (epi.task_idx % num_n_blocks) % local_n;
-            if (local_task_idx + kNumAICoresPerDomain >= num_shared_m_blocks * local_n)
-                publish_block_progress(layout::kLinear2Ready, 0);
+            if (local_task_idx + kNumAICoresPerDomain >= end * local_n)
+                publish_block_progress(layout::kLinear2Ready, group);
         }
         epi.phase = sched::BlockPhase::kNone;
     };
@@ -1176,7 +1201,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             advance_combine_push();
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
-            advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, 2);
+            advance_combine_reduce<kWorkspace, kRMSNorm, kLowLatency>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, 2);
         if constexpr (kLowLatency) {
             const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
                 (epi.num_completed_gemms != prev_epi_done) or (epi.m_idx_in_block != prev_epi_m) or
