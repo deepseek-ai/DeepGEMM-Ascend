@@ -12,6 +12,18 @@ struct LinearTaskState {
     uint32_t task_base[static_cast<uint32_t>(BlockPhase::kDone) - 1]{};  // BlockPhase order: routed Linear1/2, then shared Linear1/2
 };
 
+constexpr uint32_t kSharedL2GroupBlocks = 4;
+
+template <bool kLowLatency>
+__aicore__ constexpr bool split_shared_l2(uint32_t rows) {
+    return not kLowLatency && rows >= 16 * layout::BLOCK_M;
+}
+
+__aicore__ constexpr uint32_t shared_l2_group_end(uint32_t group, uint32_t blocks) {
+    const uint32_t end = (group + 1) * kSharedL2GroupBlocks;
+    return end < blocks ? end : blocks;
+}
+
 // Map logical M-blocks to nonempty local experts
 template <const auto& kWorkspace, bool kLowLatency>
 struct ExpertCursor {
@@ -71,18 +83,27 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         num_shared_m_blocks * num_local_n_blocks[3]};
     const auto& [num_l1_tasks, num_l2_tasks, num_shared_l1_tasks, num_shared_l2_tasks] = num_tasks;
     auto& [l1_base, l2_base, shared_l1_base, shared_l2_base] = state.task_base;
+    // Keep routed L1B ownership contiguous. Run the first shared L2
+    // groups before routing, then finish the shared tail after routed GEMMs.
+    uint32_t shared_l2_before_routed = kLowLatency ? 0 : num_shared_l2_tasks;
+    if (split_shared_l2<kLowLatency>(num_shared_tokens)) {
+        const uint32_t early_groups = num_shared_m_blocks / (2 * kSharedL2GroupBlocks);
+        shared_l2_before_routed = early_groups * kSharedL2GroupBlocks * num_local_n_blocks[3];
+    }
     const uint32_t domain_idx = core_idx / kNumAICoresPerDomain;
     const uint32_t local_core_idx = core_idx % kNumAICoresPerDomain;
 
     while (true) {
         BlockPhase phase;
+        const bool routed_done = l1_base >= num_l1_tasks and l2_base >= num_l2_tasks;
         if (shared_l1_base < num_shared_l1_tasks) {
             phase = BlockPhase::kSharedLinear1;
-        } else if (metadata_ready and shared_l2_base < num_shared_l2_tasks and (not kLowLatency or (l1_base >= num_l1_tasks and l2_base >= num_l2_tasks))) {
+        } else if (metadata_ready and shared_l2_base < num_shared_l2_tasks and
+                   (shared_l2_base < shared_l2_before_routed or routed_done)) {
             phase = BlockPhase::kSharedLinear2;
         } else {
             block_phase = metadata_ready ? BlockPhase::kDone : BlockPhase::kNone;
-            if (not metadata_ready or (l1_base >= num_l1_tasks and l2_base >= num_l2_tasks))
+            if (not metadata_ready or routed_done)
                 return ~uint32_t{0};
 
             // Prepare the next Linear2 wave with Linear1 lookahead
