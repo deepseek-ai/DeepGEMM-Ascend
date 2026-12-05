@@ -158,7 +158,8 @@ static void fp8_fp4_mega_moe(
     const bool& fast_math,
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
-    const std::optional<bool>& low_latency
+    const std::optional<bool>& low_latency,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_input_opt
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -192,6 +193,18 @@ static void fp8_fp4_mega_moe(
         DJ_HOST_ASSERT(rms_weight->scalar_type() == y.scalar_type() and rms_weight->is_contiguous());
         DJ_HOST_ASSERT(rms_weight->device() == y.device());
         DJ_HOST_ASSERT(rms_eps.has_value() and std::isfinite(rms_eps.value()) and rms_eps.value() > 0);
+    }
+
+    layout::SharedInput shared_input{};
+    if (shared_input_opt) {
+        const auto& [activation, scale] = *shared_input_opt;
+        DJ_HOST_ASSERT(num_shared_experts > 0 && num_tokens > 0 && hidden % MX_SF_DIVISOR == 0);
+        DJ_HOST_ASSERT(activation.device() == y.device() && scale.device() == y.device());
+        DJ_HOST_ASSERT(activation.scalar_type() == torch::kFloat8_e4m3fn && activation.is_contiguous());
+        DJ_HOST_ASSERT(activation.sizes() == y.sizes());
+        DJ_HOST_ASSERT(scale.scalar_type() == torch::kInt16 && scale.is_contiguous() && scale.dim() == 2);
+        DJ_HOST_ASSERT(scale.size(0) == num_tokens && scale.size(1) == hidden / MX_SF_DIVISOR);
+        shared_input = {static_cast<const uint8_t*>(activation.data_ptr()), scale.data_ptr<int16_t>()};
     }
 
     // Check stats counter
@@ -228,6 +241,7 @@ static void fp8_fp4_mega_moe(
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
+        .shared_input = shared_input,
     });
 }
 
@@ -250,7 +264,7 @@ static void register_apis(py::module_& m) {
           py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
-          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
+          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(), py::arg("shared_input") = py::none());
 }
 
 } // namespace deep_gemm::mega_moe
