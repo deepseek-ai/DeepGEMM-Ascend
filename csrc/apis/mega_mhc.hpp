@@ -16,7 +16,7 @@ namespace py = pybind11;
 
 /**
  * Execute shifted mHC, write the next residual/mixes, and apply
- * RMSNorm with optional FP8 E4M3 quantization. T is the token count; H is hidden.
+ * RMSNorm with optional MXFP4 E2M1 quantization. T is the token count; H is hidden.
  *
  * Inputs:
  *     x                    [T,H]                           BF16
@@ -45,7 +45,7 @@ namespace py = pybind11;
  *     new_post_mix         [T,hc_mult,1]                   FP32
  *     new_comb_res_mix     [T,hc_mult,hc_mult]             FP32
  *     y_bf16               [T,H] BF16 | None
- *     y_fp8                [T,H] float8_e4m3fn | None
+ *     y_fp4                [T,H/2] int8 (packed E2M1 x2) | None
  *     y_gemm_sf            [T,H/64] int16 column-major | None
  *     y_routed_sf          [T,H/64] int16 row-major | None
  *     y_shared_sf          Must be None on Ascend
@@ -54,13 +54,14 @@ namespace py = pybind11;
  *
  * shifted_prev_mix supplies the previous sublayer's pre-mix for PreApply;
  * new_prev_mix receives the newly computed coefficients for the next sublayer.
- * y_bf16 and y_fp8 are independent optional outputs; at least one is required.
- * With y_fp8, supply exactly one of y_gemm_sf and y_routed_sf. FP8 is quantized
- * from the normalized value rounded to BF16, including FP8-only output.
+ * y_bf16 and y_fp4 are independent optional outputs; at least one is required.
+ * With y_fp4, supply exactly one of y_gemm_sf and y_routed_sf. MXFP4 is quantized
+ * from the normalized value rounded to BF16, including FP4-only output.
  *
  * Each SF covers 32 H elements; two adjacent UE8M0 exponent bytes are packed
- * into one int16. y_routed_sf must be contiguous; y_gemm_sf must have
- * stride(0) == 1 and stride(1) >= T and divisible by 4.
+ * into one int16. y_fp4 packs two E2M1 values per byte along H.
+ * y_routed_sf must be contiguous; y_gemm_sf must have stride(0) == 1 and
+ * stride(1) >= T and divisible by 4.
  * Ascend MegaMoE shares routed SF with its shared experts; a separate
  * y_shared_sf is unsupported and shared_sf_block_m must be 0.
  * All other tensors must be contiguous. All tensors must share one NPU device,
@@ -90,7 +91,7 @@ static void mega_mhc(const torch::Tensor& x,
                      const torch::Tensor& new_post_mix,
                      const torch::Tensor& new_comb_res_mix,
                      const std::optional<torch::Tensor>& y_bf16,
-                     const std::optional<torch::Tensor>& y_fp8,
+                     const std::optional<torch::Tensor>& y_fp4,
                      const std::optional<torch::Tensor>& y_gemm_sf,
                      const std::optional<torch::Tensor>& y_routed_sf,
                      const std::optional<torch::Tensor>& y_shared_sf,
@@ -98,10 +99,10 @@ static void mega_mhc(const torch::Tensor& x,
     using namespace layout::mega_mhc;
     constexpr uint32_t kHiddenPerSFWord = 64;
 
-    DJ_HOST_ASSERT(y_bf16.has_value() or y_fp8.has_value(), "provide at least one of y_bf16 and y_fp8");
+    DJ_HOST_ASSERT(y_bf16.has_value() or y_fp4.has_value(), "provide at least one of y_bf16 and y_fp4");
     DJ_HOST_ASSERT(not (y_gemm_sf.has_value() and y_routed_sf.has_value()), "provide only one of y_gemm_sf and y_routed_sf");
     const auto& y_sf = y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
-    DJ_HOST_ASSERT(y_fp8.has_value() == y_sf.has_value(), "y_fp8 requires exactly one of y_gemm_sf and y_routed_sf, and vice versa");
+    DJ_HOST_ASSERT(y_fp4.has_value() == y_sf.has_value(), "y_fp4 requires exactly one of y_gemm_sf and y_routed_sf, and vice versa");
     DJ_HOST_ASSERT(not y_shared_sf.has_value(), "Ascend MegaMoE shares y_routed_sf; a separate y_shared_sf is unsupported");
     DJ_HOST_ASSERT(shared_sf_block_m == 0, "shared_sf_block_m must be 0 on Ascend");
 
@@ -139,8 +140,8 @@ static void mega_mhc(const torch::Tensor& x,
     check_tensor(new_prev_mix, torch::kFloat, shifted_prev_mix.sizes(), "new_prev_mix");
     if (y_bf16.has_value())
         check_tensor(*y_bf16, torch::kBFloat16, x.sizes(), "y_bf16");
-    if (y_fp8.has_value())
-        check_tensor(*y_fp8, torch::kFloat8_e4m3fn, x.sizes(), "y_fp8");
+    if (y_fp4.has_value())
+        check_tensor(*y_fp4, torch::kInt8, {num_tokens, hidden / 2}, "y_fp4");
     if (y_sf.has_value()) {
         check_tensor(*y_sf, torch::kShort, {num_tokens, hidden / kHiddenPerSFWord},
                      y_routed_sf.has_value() ? "y_routed_sf" : "y_gemm_sf", false);
@@ -157,7 +158,7 @@ static void mega_mhc(const torch::Tensor& x,
                     mix_scales, mix_bases, new_prev_mix, new_post_mix, new_comb_res_mix,
                     hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters, shifted_prev_mix,
                     rmsnorm_weight, rmsnorm_eps, rmsnorm_scale,
-                    y_bf16, y_fp8, y_sf);
+                    y_bf16, y_fp4, y_sf);
 }
 
 static void register_apis(pybind11::module_& m) {
@@ -185,7 +186,7 @@ static void register_apis(pybind11::module_& m) {
           py::arg("new_post_mix"),
           py::arg("new_comb_res_mix"),
           py::arg("y_bf16") = std::nullopt,
-          py::arg("y_fp8") = std::nullopt,
+          py::arg("y_fp4") = std::nullopt,
           py::arg("y_gemm_sf") = std::nullopt,
           py::arg("y_routed_sf") = std::nullopt,
           py::arg("y_shared_sf") = std::nullopt,

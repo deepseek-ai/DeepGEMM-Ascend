@@ -4,6 +4,14 @@
 
 namespace deep_gemm::mega_mhc {
 
+// MXFP4 quantization follows aclnnDynamicMxQuantV3 scaleAlg=2 with a custom dstTypeMax:
+// S = amax / 7.25 rounded up to UE8M0, P = E2M1(BF16(y) * BF16(1/S))
+constexpr float kFP4DstTypeMax = 7.25f;
+// BF16 amax below dstTypeMax * 2^-126 makes S subnormal, which the reference scale rule maps to exponent byte 0
+constexpr uint16_t kFP4SubnormalAmaxBits =
+    static_cast<uint16_t>((__builtin_bit_cast(uint32_t, kFP4DstTypeMax) - (126u << 23)) >> 16);
+constexpr uint16_t kFP4NonfiniteAmaxBits = 0x7f80;
+
 // Reduce K-split partials in ascending split order into split 0
 template <uint32_t kNumKSplits, uint32_t kNumElements>
 __simd_vf__ inline void vf_reduce_splits(__ubuf__ float* partials) {
@@ -347,10 +355,22 @@ __simd_vf__ inline void vf_reduce_rmsnorm_scale(__ubuf__ float* ub_rms_sqr_sum,
     asc_storealign(ub_rms_sqr_sum, rms_scale, m_mask_b32);
 }
 
-// Normalize to BF16, then quantize the rounded values
-template <uint32_t BLOCK_H, uint32_t SUB_BLOCK_H, uint32_t kSFStride = 1, bool kStoreFP8 = true>
+// Pack adjacent B32 word pairs of scaled BF16 values into E2M1 bytes (first -> low nibble)
+__simd_callee__ inline void vf_pack_fp4_pairs(vector_bfloat16_t first, vector_bfloat16_t second,
+                                              __ubuf__ uint32_t* dst, vector_bool mask_b8) {
+    vector_uint8_t fp4_first, fp4_second;
+    asc_bfloat162e2m1x2_rn(reinterpret_cast<vector_fp4x2_e2m1_t&>(fp4_first), first, mask_b8,
+                           ASC_DISPERSE_FIRST_QUARTER);
+    asc_bfloat162e2m1x2_rn(reinterpret_cast<vector_fp4x2_e2m1_t&>(fp4_second), second, mask_b8,
+                           ASC_DISPERSE_SECOND_QUARTER);
+    asc_add(fp4_first, fp4_first, fp4_second, mask_b8);
+    asc_storealign_pack(dst, reinterpret_cast<vector_uint32_t&>(fp4_first), mask_b8);
+}
+
+// Normalize to BF16, then MXFP4-quantize the rounded values
+template <uint32_t BLOCK_H, uint32_t SUB_BLOCK_H, uint32_t kSFStride = 1, bool kStoreFP4 = true>
 __simd_vf__ inline void vf_norm_quant_row(__ubuf__ bfloat16_t* ub_y_bf16, __ubuf__ float* ub_rms_scale,
-                                          __ubuf__ bfloat16_t* ub_rmsnorm_weight, __ubuf__ float8_e4m3_t* ub_y_fp8,
+                                          __ubuf__ bfloat16_t* ub_rmsnorm_weight, __ubuf__ uint8_t* ub_y_fp4,
                                           __ubuf__ uint16_t* ub_y_sf, uint16_t sf_offset = 0) {
     constexpr uint32_t VL_b16 = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
 
@@ -368,7 +388,7 @@ __simd_vf__ inline void vf_norm_quant_row(__ubuf__ bfloat16_t* ub_y_bf16, __ubuf
     // Lane l collects H32 group l: pair = l / 8, group within pair = l % 8
     vector_int16_t lane_idx;
     vector_uint16_t quant_block_idx_in_pair, h_pair_idx, index_mask, abs_bits_mask, quant_abs_max;
-    if constexpr (kStoreFP8) {
+    if constexpr (kStoreFP4) {
         asc_arange(lane_idx, int16_t(0));
         asc_duplicate_scalar(index_mask, uint16_t(kNumQuantBlocksPerPair - 1), mask_b16);
         asc_and(quant_block_idx_in_pair, reinterpret_cast<vector_uint16_t&>(lane_idx), index_mask, mask_b16);
@@ -403,7 +423,7 @@ __simd_vf__ inline void vf_norm_quant_row(__ubuf__ bfloat16_t* ub_y_bf16, __ubuf
         }
         asc_storealign_intlv(ub_y_bf16 + h_idx, norm_y_bf16[h_idx / (2 * SUB_BLOCK_H)][0], norm_y_bf16[h_idx / (2 * SUB_BLOCK_H)][1]);
 
-        if constexpr (kStoreFP8) {
+        if constexpr (kStoreFP4) {
             // One datablock spans H32 after pairing even and odd elements
             vector_uint16_t abs_even, abs_odd, pair_abs_max, pair_abs_max_broadcast;
             asc_and(abs_even, reinterpret_cast<vector_uint16_t&>(norm_y_bf16[h_idx / (2 * SUB_BLOCK_H)][0]), abs_bits_mask, mask_b16);
@@ -417,37 +437,32 @@ __simd_vf__ inline void vf_norm_quant_row(__ubuf__ bfloat16_t* ub_y_bf16, __ubuf
         }
     }
 
-    if constexpr (kStoreFP8) {
-        // Widen dense BF16 amax lanes to two contiguous FP32 vectors
-        vector_uint16_t zero;
-        vector_float amax[2];
-        asc_duplicate_scalar(zero, uint16_t(0), mask_b16);
-        asc_intlv(reinterpret_cast<vector_uint16_t&>(amax[0]), reinterpret_cast<vector_uint16_t&>(amax[1]), zero, quant_abs_max);
-
-        // Match TileKernels: clamp amax, round scale upward, then cast inverse scale to BF16
-        vector_uint32_t scale_exponents[2], exponent_bias_sum;
-        vector_bfloat16_t inverse_scales[2];
-        asc_duplicate_scalar(exponent_bias_sum, uint32_t(254), mask_b32);
-        #pragma unroll
-        for (uint32_t vector_idx = 0; vector_idx < 2; ++ vector_idx) {
-            asc_max_scalar(amax[vector_idx], amax[vector_idx], 1e-4f, mask_b32);
-            asc_mul_scalar(amax[vector_idx], amax[vector_idx], 1.0f / 448.0f, mask_b32);
-            asc_add_scalar(scale_exponents[vector_idx], reinterpret_cast<vector_uint32_t&>(amax[vector_idx]), uint32_t(-1), mask_b32);
-            asc_shiftright_scalar(scale_exponents[vector_idx], scale_exponents[vector_idx], uint32_t(23), mask_b32);
-            asc_add_scalar(scale_exponents[vector_idx], scale_exponents[vector_idx], uint32_t(1), mask_b32);
-
-            vector_uint32_t inverse_bits;
-            asc_sub(inverse_bits, exponent_bias_sum, scale_exponents[vector_idx], mask_b32);
-            asc_shiftleft_scalar(inverse_bits, inverse_bits, uint32_t(23), mask_b32);
-            asc_float2bfloat16_rn_sat(inverse_scales[vector_idx], reinterpret_cast<vector_float&>(inverse_bits), mask_b16);
-        }
-
-        // Compact the low halfwords back into H32 group order
-        vector_uint16_t scale_exponent, inverse_scale_bits, unused;
-        asc_deintlv(scale_exponent, unused,
-                    reinterpret_cast<vector_uint16_t&>(scale_exponents[0]), reinterpret_cast<vector_uint16_t&>(scale_exponents[1]));
-        asc_deintlv(inverse_scale_bits, unused,
-                    reinterpret_cast<vector_uint16_t&>(inverse_scales[0]), reinterpret_cast<vector_uint16_t&>(inverse_scales[1]));
+    if constexpr (kStoreFP4) {
+        // S = amax / 7.25 rounded up to UE8M0: byte = E_bf16 - 2 + (mantissa > 104).
+        // Subnormal-scale blocks (S < 2^-126) and non-finite blocks follow aclnnDynamicMxQuantV3.
+        vector_uint16_t scale_exponent, inverse_scale_bits, byte_fill;
+        vector_bool special;
+        asc_add_scalar(reinterpret_cast<vector_int16_t&>(scale_exponent),
+                       reinterpret_cast<vector_int16_t&>(quant_abs_max), int16_t(-233), mask_b16);
+        asc_shiftright_scalar(reinterpret_cast<vector_int16_t&>(scale_exponent),
+                              reinterpret_cast<vector_int16_t&>(scale_exponent), int16_t(7), mask_b16);
+        asc_max_scalar(reinterpret_cast<vector_int16_t&>(scale_exponent),
+                       reinterpret_cast<vector_int16_t&>(scale_exponent), int16_t(0), mask_b16);
+        asc_lt_scalar(special, quant_abs_max, kFP4SubnormalAmaxBits, mask_b16);
+        asc_duplicate_scalar(byte_fill, uint16_t(0), mask_b16);
+        asc_select(scale_exponent, byte_fill, scale_exponent, special);
+        asc_ge_scalar(special, quant_abs_max, kFP4NonfiniteAmaxBits, mask_b16);
+        asc_duplicate_scalar(byte_fill, uint16_t(0x00ff), mask_b16);
+        asc_select(scale_exponent, byte_fill, scale_exponent, special);
+        asc_duplicate_scalar(byte_fill, uint16_t(254), mask_b16);
+        asc_sub(inverse_scale_bits, byte_fill, scale_exponent, mask_b16);
+        asc_shiftleft_scalar(inverse_scale_bits, inverse_scale_bits, uint16_t(7), mask_b16);
+        asc_eq_scalar(special, quant_abs_max, uint16_t(0), mask_b16);
+        asc_duplicate_scalar(byte_fill, uint16_t(0), mask_b16);
+        asc_select(inverse_scale_bits, byte_fill, inverse_scale_bits, special);
+        asc_ge_scalar(special, quant_abs_max, kFP4NonfiniteAmaxBits, mask_b16);
+        asc_duplicate_scalar(byte_fill, uint16_t(0x7f81), mask_b16);
+        asc_select(inverse_scale_bits, byte_fill, inverse_scale_bits, special);
         // Pack two exponents per uint16 and scatter to the requested SF stride
         vector_uint8_t packed_sf;
         asc_pack_to_low(packed_sf, scale_exponent);
@@ -459,47 +474,38 @@ __simd_vf__ inline void vf_norm_quant_row(__ubuf__ bfloat16_t* ub_y_bf16, __ubuf
         const auto sf_pair_mask_b16 = asc_update_mask_b16(num_sf_pairs);
         asc_scatter(ub_y_sf, reinterpret_cast<vector_uint16_t&>(packed_sf), reinterpret_cast<vector_uint16_t&>(sf_idx), sf_pair_mask_b16);
 
-        // inverse_scale_idx = h_idx/32 + lane/16 for both even and odd H vectors
+        // inverse_scale_idx = h_idx/32 + lane/16 for both B32-deinterleaved halves
         vector_uint16_t inverse_scale_base_idx;
         asc_shiftright_scalar(inverse_scale_base_idx, reinterpret_cast<vector_uint16_t&>(lane_idx), uint16_t(__builtin_ctz(kQuantBlockH / 2)), mask_b16);
+        // Normalized BF16 Y was stored above; make it visible to the packing reloads
+        asc_mem_bar(VST_VLD);
 
         #pragma unroll
         for (uint32_t h_idx = 0; h_idx < BLOCK_H; h_idx += 2 * SUB_BLOCK_H) {
-            vector_bfloat16_t inverse_scale;
+            vector_bfloat16_t inverse_scale, scaled_y[2];
             vector_uint16_t inverse_scale_idx;
             asc_add_scalar(inverse_scale_idx, inverse_scale_base_idx, uint16_t(h_idx / kQuantBlockH), mask_b16);
             asc_gather(inverse_scale, reinterpret_cast<vector_bfloat16_t&>(inverse_scale_bits), inverse_scale_idx);
 
-            vector_bfloat16_t scaled_y_even, scaled_y_odd;
-            vector_float y[4];
-            asc_mul(scaled_y_even, norm_y_bf16[h_idx / (2 * SUB_BLOCK_H)][0], inverse_scale, mask_b16);
-            asc_mul(scaled_y_odd, norm_y_bf16[h_idx / (2 * SUB_BLOCK_H)][1], inverse_scale, mask_b16);
-            asc_bfloat162float(y[0], scaled_y_even, mask_b16);
-            asc_bfloat162float(y[1], scaled_y_odd, mask_b16);
-            asc_bfloat162float_v2(y[2], scaled_y_even, mask_b16);
-            asc_bfloat162float_v2(y[3], scaled_y_odd, mask_b16);
+            // FP4 packs two E2M1 values per byte, so adjacent H pairs come from B32 word deinterleaving
+            asc_loadalign_deintlv(reinterpret_cast<vector_uint32_t&>(scaled_y[0]), reinterpret_cast<vector_uint32_t&>(scaled_y[1]),
+                                  reinterpret_cast<__ubuf__ uint32_t*>(ub_y_bf16 + h_idx));
+            asc_mul(scaled_y[0], scaled_y[0], inverse_scale, mask_b16);
+            asc_mul(scaled_y[1], scaled_y[1], inverse_scale, mask_b16);
 
-            vector_fp8_e4m3fn_t fp8[4];
-            vector_uint8_t packed;
-            asc_float2e4m3_rn_sat(fp8[0], y[0], mask_b8);
-            asc_float2e4m3_rn_sat_v2(fp8[1], y[1], mask_b8);
-            asc_float2e4m3_rn_sat_v3(fp8[2], y[2], mask_b8);
-            asc_float2e4m3_rn_sat_v4(fp8[3], y[3], mask_b8);
-            asc_or(packed, reinterpret_cast<vector_uint8_t&>(fp8[0]), reinterpret_cast<vector_uint8_t&>(fp8[1]), mask_b8);
-            asc_or(packed, packed, reinterpret_cast<vector_uint8_t&>(fp8[2]), mask_b8);
-            asc_or(packed, packed, reinterpret_cast<vector_uint8_t&>(fp8[3]), mask_b8);
-            asc_storealign(reinterpret_cast<__ubuf__ uint8_t*>(ub_y_fp8 + h_idx), packed, mask_b8);
+            vf_pack_fp4_pairs(scaled_y[0], scaled_y[1],
+                              reinterpret_cast<__ubuf__ uint32_t*>(ub_y_fp4 + h_idx / 2), mask_b8);
         }
     }
 }
 
 template <
     uint32_t BLOCK_M, uint32_t BLOCK_H, uint32_t SUB_BLOCK_H,
-    uint32_t kSFStride, bool kStoreFP8, uint32_t kSFRowStride,
+    uint32_t kSFStride, bool kStoreFP4, uint32_t kSFRowStride,
     bool kNormalize = true, bool kPrepareQuant = true, bool kApplyQuant = true
 >
 __simd_vf__ inline void vf_norm_quant_block(__ubuf__ bfloat16_t* y, __ubuf__ float* scale,
-                                          __ubuf__ bfloat16_t* weight, __ubuf__ float8_e4m3_t* fp8,
+                                          __ubuf__ bfloat16_t* weight, __ubuf__ uint8_t* fp4,
                                           __ubuf__ uint16_t* sf, __ubuf__ uint16_t* amax) {
     constexpr uint32_t kQuantBlockH = MX_SF_DIVISOR / 2;
     constexpr uint32_t kNumGroups = 2 * SUB_BLOCK_H / kQuantBlockH;
@@ -562,7 +568,7 @@ __simd_vf__ inline void vf_norm_quant_block(__ubuf__ bfloat16_t* y, __ubuf__ flo
                     asc_or(reinterpret_cast<vector_uint16_t&>(norm_y[parity_idx]), reinterpret_cast<vector_uint16_t&>(bf16_lo), reinterpret_cast<vector_uint16_t&>(bf16_hi), mask_b16);
                 }
                 asc_storealign_intlv(y + row_idx * BLOCK_H + h_idx, norm_y[0], norm_y[1]);
-                if constexpr (kStoreFP8) {
+                if constexpr (kStoreFP4) {
                     vector_uint16_t even_abs, odd_abs, group_max;
                     asc_and(even_abs, reinterpret_cast<vector_uint16_t&>(norm_y[0]), abs_mask, mask_b16);
                     asc_and(odd_abs, reinterpret_cast<vector_uint16_t&>(norm_y[1]), abs_mask, mask_b16);
@@ -572,7 +578,7 @@ __simd_vf__ inline void vf_norm_quant_block(__ubuf__ bfloat16_t* y, __ubuf__ flo
                 }
             }
         }
-        if constexpr (kStoreFP8 and (kPrepareQuant or kApplyQuant)) {
+        if constexpr (kStoreFP4 and (kPrepareQuant or kApplyQuant)) {
             vector_uint16_t inverse_bits;
             if constexpr (kPrepareQuant) {
                 vector_uint16_t quant_abs_max;
@@ -582,23 +588,32 @@ __simd_vf__ inline void vf_norm_quant_block(__ubuf__ bfloat16_t* y, __ubuf__ flo
                 asc_add(amax_idx, amax_idx, group_idx, mask_b16);
                 uint32_t num_amax = BLOCK_M * kNumGroups;
                 asc_gather(quant_abs_max, amax_h, amax_idx, asc_update_mask_b16(num_amax));
-                constexpr uint16_t kMaxBits = __builtin_bit_cast(uint32_t, 448.0f) >> 16;
-                constexpr uint16_t kOffset = (kMaxBits >> 7) - 127;
-                constexpr uint16_t kBias = 127 - (kMaxBits & 127);
-                constexpr uint16_t kMinExponent = ((__builtin_bit_cast(uint32_t, 1e-4f * (1.0f / 448.0f)) - 1) >> 23) + 1;
-                constexpr uint16_t kMinBits = ((kMinExponent + kOffset) << 7) | (kMaxBits & 127);
-                vector_uint16_t exponent, bias, exceptional_bias;
-                vector_bool inf_nan;
-                asc_ge_scalar(inf_nan, quant_abs_max, uint16_t(0x7f80), mask_b16);
-                asc_duplicate_scalar(bias, uint16_t(kBias - (kOffset << 7)), mask_b16);
-                asc_duplicate_scalar(exceptional_bias, uint16_t(127), mask_b16);
-                asc_select(bias, exceptional_bias, bias, inf_nan);
-                asc_max_scalar(exponent, quant_abs_max, kMinBits, mask_b16);
-                asc_add(exponent, exponent, bias, mask_b16);
-                asc_shiftright_scalar(exponent, exponent, uint16_t(7), mask_b16);
-                asc_duplicate_scalar(bias, uint16_t(254), mask_b16);
-                asc_sub(inverse_bits, bias, exponent, mask_b16);
+
+                // S = amax / 7.25 rounded up to UE8M0: byte = E_bf16 - 2 + (mantissa > 104).
+                // Subnormal-scale blocks (S < 2^-126) and non-finite blocks follow aclnnDynamicMxQuantV3.
+                vector_uint16_t exponent, byte_fill;
+                vector_bool special;
+                asc_add_scalar(reinterpret_cast<vector_int16_t&>(exponent),
+                               reinterpret_cast<vector_int16_t&>(quant_abs_max), int16_t(-233), mask_b16);
+                asc_shiftright_scalar(reinterpret_cast<vector_int16_t&>(exponent),
+                                      reinterpret_cast<vector_int16_t&>(exponent), int16_t(7), mask_b16);
+                asc_max_scalar(reinterpret_cast<vector_int16_t&>(exponent),
+                               reinterpret_cast<vector_int16_t&>(exponent), int16_t(0), mask_b16);
+                asc_lt_scalar(special, quant_abs_max, kFP4SubnormalAmaxBits, mask_b16);
+                asc_duplicate_scalar(byte_fill, uint16_t(0), mask_b16);
+                asc_select(exponent, byte_fill, exponent, special);
+                asc_ge_scalar(special, quant_abs_max, kFP4NonfiniteAmaxBits, mask_b16);
+                asc_duplicate_scalar(byte_fill, uint16_t(0x00ff), mask_b16);
+                asc_select(exponent, byte_fill, exponent, special);
+                asc_duplicate_scalar(byte_fill, uint16_t(254), mask_b16);
+                asc_sub(inverse_bits, byte_fill, exponent, mask_b16);
                 asc_shiftleft_scalar(inverse_bits, inverse_bits, uint16_t(7), mask_b16);
+                asc_eq_scalar(special, quant_abs_max, uint16_t(0), mask_b16);
+                asc_duplicate_scalar(byte_fill, uint16_t(0), mask_b16);
+                asc_select(inverse_bits, byte_fill, inverse_bits, special);
+                asc_ge_scalar(special, quant_abs_max, kFP4NonfiniteAmaxBits, mask_b16);
+                asc_duplicate_scalar(byte_fill, uint16_t(0x7f81), mask_b16);
+                asc_select(inverse_bits, byte_fill, inverse_bits, special);
                 vector_uint8_t packed_sf;
                 vector_uint16_t sf_idx;
                 asc_pack_to_low(packed_sf, exponent);
@@ -616,28 +631,20 @@ __simd_vf__ inline void vf_norm_quant_block(__ubuf__ bfloat16_t* y, __ubuf__ flo
             if constexpr (kApplyQuant) {
                 #pragma unroll 1
                 for (uint32_t row_idx = 0; row_idx < BLOCK_M; ++ row_idx) {
-                    vector_bfloat16_t norm_y[2], inverse_scale, scaled[2];
+                    vector_bfloat16_t inverse_scale, scaled[2];
                     vector_uint16_t inverse_idx;
-                    asc_loadalign_deintlv(norm_y[0], norm_y[1], y + row_idx * BLOCK_H + h_idx);
+                    // FP4 packs two E2M1 values per byte, so adjacent H pairs come from B32 word deinterleaving
+                    asc_loadalign_deintlv(reinterpret_cast<vector_uint32_t&>(scaled[0]),
+                                          reinterpret_cast<vector_uint32_t&>(scaled[1]),
+                                          reinterpret_cast<__ubuf__ uint32_t*>(y + row_idx * BLOCK_H + h_idx));
                     asc_add_scalar(inverse_idx, inverse_base_idx, uint16_t(row_idx * kNumGroups), mask_b16);
                     asc_gather(inverse_scale, reinterpret_cast<vector_bfloat16_t&>(inverse_bits), inverse_idx);
-                    asc_mul(scaled[0], norm_y[0], inverse_scale, mask_b16);
-                    asc_mul(scaled[1], norm_y[1], inverse_scale, mask_b16);
-                    vector_float value[4];
-                    asc_bfloat162float(value[0], scaled[0], mask_b16);
-                    asc_bfloat162float(value[1], scaled[1], mask_b16);
-                    asc_bfloat162float_v2(value[2], scaled[0], mask_b16);
-                    asc_bfloat162float_v2(value[3], scaled[1], mask_b16);
-                    vector_fp8_e4m3fn_t quantized[4];
-                    vector_uint8_t packed;
-                    asc_float2e4m3_rn_sat(quantized[0], value[0], mask_b8);
-                    asc_float2e4m3_rn_sat_v2(quantized[1], value[1], mask_b8);
-                    asc_float2e4m3_rn_sat_v3(quantized[2], value[2], mask_b8);
-                    asc_float2e4m3_rn_sat_v4(quantized[3], value[3], mask_b8);
-                    asc_or(packed, reinterpret_cast<vector_uint8_t&>(quantized[0]), reinterpret_cast<vector_uint8_t&>(quantized[1]), mask_b8);
-                    asc_or(packed, packed, reinterpret_cast<vector_uint8_t&>(quantized[2]), mask_b8);
-                    asc_or(packed, packed, reinterpret_cast<vector_uint8_t&>(quantized[3]), mask_b8);
-                    asc_storealign(reinterpret_cast<__ubuf__ uint8_t*>(fp8 + row_idx * BLOCK_H + h_idx), packed, mask_b8);
+                    asc_mul(scaled[0], scaled[0], inverse_scale, mask_b16);
+                    asc_mul(scaled[1], scaled[1], inverse_scale, mask_b16);
+
+                    vf_pack_fp4_pairs(scaled[0], scaled[1],
+                                      reinterpret_cast<__ubuf__ uint32_t*>(fp4 + (row_idx * BLOCK_H + h_idx) / 2),
+                                      mask_b8);
                 }
             }
         }
