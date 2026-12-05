@@ -20,6 +20,7 @@ struct MegaMoEArgs {
     void* rms_weight;
     float rms_eps;
     std::optional<bool> low_latency;
+    mega_moe::layout::SharedInput shared_input;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -39,7 +40,8 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
-    const auto code = std::format(R"(
+    const std::string policy = args.shared_input.data ? "#define DG_DISTINCT_SHARED_INPUT 1\n" : "#define DG_DISTINCT_SHARED_INPUT 0\n";
+    const auto code = policy + std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -61,7 +63,7 @@ static void __instantiate() {{
     const auto stream = get_current_npu_stream();
     jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
-                args.sym_buffer, args.rms_weight, args.rms_eps);
+                args.sym_buffer, args.rms_weight, args.rms_eps, args.shared_input);
 }
 
 } // namespace deep_gemm

@@ -160,7 +160,7 @@ class MegaMoECase:
         buffer.topk_weights[:num_tokens].copy_(self.topk_weights)
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
 
-    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None):
+    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, shared_input=None):
         out = self.y if out is None else out
         rms_weight = self.rms_weight if use_rms_norm else None
         deep_gemm.fp8_fp4_mega_moe(
@@ -169,10 +169,10 @@ class MegaMoECase:
             shared_l2_weights=self.transformed_shared_l2_weights,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
-            low_latency=low_latency)
+            low_latency=low_latency, shared_input=shared_input)
         return out
 
-    def run_baseline(self, synchronize_compile=False):
+    def run_baseline(self, synchronize_compile=False, shared_input=None):
         buffer = self.buffer
         # Dispatch -> Linear1 -> SwiGLU -> Linear2 -> combine, without communication overlap
         # Allocate actual padded receive rows instead of the EP-scaled worst-case capacity
@@ -194,7 +194,8 @@ class MegaMoECase:
             shared_l1_y = torch.empty((self.y.size(0), 2 * buffer.num_shared_experts * buffer.intermediate_hidden),
                                       dtype=torch.bfloat16, device='npu')
             shared_y = torch.empty_like(self.y, dtype=torch.bfloat16)
-            deep_gemm.fp8_gemm_nt(self.x, self.shared_l1_weights, shared_l1_y, recipe=(1, 1, 32))
+            deep_gemm.fp8_gemm_nt(self.x if shared_input is None else shared_input, self.shared_l1_weights,
+                                  shared_l1_y, recipe=(1, 1, 32))
             shared_l2_x = self.swiglu(shared_l1_y)
             deep_gemm.fp8_gemm_nt(shared_l2_x, self.shared_l2_weights, shared_y, recipe=(1, 1, 32))
         # Join ranks after cold compilation before DeepEP combine
@@ -384,6 +385,11 @@ def test(local_rank, args):
                 if not args.skip_correctness:
                     if case_idx == 1 and case.rms_weight is not None:
                         check_rms_api(case)
+                    if shared and case.ep_buffer is not None:
+                        pair = make_npu_fp8((num_tokens, hidden), 41000 + group.rank()) if num_tokens else None
+                        actual = case.run_fused(shared_input=pair, low_latency=args.low_latency)
+                        expected = case.run_baseline(synchronize_compile=True, shared_input=pair)
+                        check_output(actual, expected, case.rms_weight, case.rms_eps)
                     check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
                 if not args.skip_prof:
                     dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency), once_in_node=True)

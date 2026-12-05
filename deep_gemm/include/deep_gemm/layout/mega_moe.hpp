@@ -160,6 +160,12 @@ struct LinearWeights {
     __gm__ const int16_t* sf;
 };
 
+// Optional local Shared Linear1 activation, with one int16 E8M0 pair per 64 columns.
+struct SharedInput {
+    __gm__ const uint8_t* data;
+    __gm__ const int16_t* sf;
+};
+
 struct Weights {
     LinearWeights l1;
     LinearWeights l2;
