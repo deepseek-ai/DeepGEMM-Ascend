@@ -85,10 +85,16 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
     auto& [l1_base, l2_base, shared_l1_base, shared_l2_base] = state.task_base;
     // Keep routed L1B ownership contiguous. Run the first shared L2
     // groups before routing, then finish the shared tail after routed GEMMs.
+    uint32_t shared_l1_before_routed = num_shared_l1_tasks;
     uint32_t shared_l2_before_routed = kLowLatency ? 0 : num_shared_l2_tasks;
     if (split_shared_l2<kLowLatency>(num_shared_tokens)) {
         const uint32_t early_groups = num_shared_m_blocks / (2 * kSharedL2GroupBlocks);
         shared_l2_before_routed = early_groups * kSharedL2GroupBlocks * num_local_n_blocks[3];
+        // A final early L2 wave can cross a group boundary. Queue every L1
+        // column for the rows that wave can touch before handing L1B to routed.
+        const uint32_t early_l2_wave_end = ceil_div(shared_l2_before_routed, kNumAICoresPerDomain) * kNumAICoresPerDomain;
+        const uint32_t early_shared_blocks = min(num_shared_m_blocks, ceil_div(early_l2_wave_end, num_local_n_blocks[3]));
+        shared_l1_before_routed = early_shared_blocks * num_local_n_blocks[2];
     }
     const uint32_t domain_idx = core_idx / kNumAICoresPerDomain;
     const uint32_t local_core_idx = core_idx % kNumAICoresPerDomain;
@@ -96,7 +102,8 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
     while (true) {
         BlockPhase phase;
         const bool routed_done = l1_base >= num_l1_tasks and l2_base >= num_l2_tasks;
-        if (shared_l1_base < num_shared_l1_tasks) {
+        if (shared_l1_base < num_shared_l1_tasks and
+            (shared_l1_base < shared_l1_before_routed or (metadata_ready and routed_done))) {
             phase = BlockPhase::kSharedLinear1;
         } else if (metadata_ready and shared_l2_base < num_shared_l2_tasks and
                    (shared_l2_base < shared_l2_before_routed or routed_done)) {
