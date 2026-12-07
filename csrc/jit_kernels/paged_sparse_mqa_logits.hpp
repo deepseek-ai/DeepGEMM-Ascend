@@ -23,7 +23,7 @@ struct PagedSparseMQALayout {
         num_q_tokens(num_q_tokens), num_max_sparse_blocks(num_max_sparse_blocks), sparse_block_kv(sparse_block_kv),
         page_kv(page_kv), num_ai_cores(num_ai_cores), is_fp4(is_fp4) {
         using namespace layout::paged_sparse_mqa_logits;
-        DJ_HOST_ASSERT(num_ai_cores >= 1 && num_ai_cores <= 32);
+        DJ_HOST_ASSERT(num_ai_cores >= 1);
         DJ_HOST_ASSERT(num_max_sparse_blocks > 0 && num_max_sparse_blocks <= kMaxOutputTokens / sparse_block_kv);
         const uint64_t num_ranges = 2 * num_ai_cores, row_capacity = kMaxOutputTokens / sparse_block_kv;
         const uint64_t num_records = num_ranges * ceil_div<uint64_t>(num_q_tokens, num_ranges) *

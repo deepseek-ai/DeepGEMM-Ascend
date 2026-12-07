@@ -1156,6 +1156,8 @@ def test_sparse_mqa_logits_boundaries(run_contiguous=True, run_paged=False):
         (12, True, True, 7, 513, 8, 64, False),
         (20, False, True, 9, 512, 8, 128, False),
         (8, False, True, 3, 64, 16, 8, False),
+        (32, True, True, 64, 2048, 8, 128, False),
+        (32, True, True, 73, 2048, 8, 128, False),
     )
     calls = [partial(run_sparse_mqa_logits_case, heads, fp4, paged, nq, kv, block, capacity,
                      True, use_unaligned_ks=unaligned, check_snapshot=paged,
