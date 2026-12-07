@@ -65,6 +65,82 @@ The `bf16_gemm_nn` and `fp8_fp4_gemm_nn` interfaces take `A[M, K]` and `B[K, N]`
 deep_gemm.bf16_gemm_nn(a, b, c=bias, d=d)
 ```
 
+### MegaMoE
+
+MegaMoE runs expert-parallel dispatch, Linear1, SwiGLU, Linear2, and combine in one
+mixed AIC/AIV kernel. AIV0 builds the route schedule and stages routed weights in
+L1B. AIV1 transfers activations and scales, applies SwiGLU and route weights, and
+quantizes the result before Linear2. The Cube executes both GEMMs and emits BF16
+expert results. Combine accumulates those results in FP32 and supports BF16 or
+FP32 output with optional RMSNorm.
+
+`SymmBuffer(mma_type=...)` selects the GEMM operands, and every rank must use the same value:
+
+| `mma_type`       | Activations: `x` and Linear2 inputs | Routed weights | Shared-expert weights |
+| :---             | :---                                | :---           | :---                  |
+| `fp8xfp4`        | FP8 E4M3                            | FP4            | FP8                   |
+| `fp4xfp4` (W4A4) | FP4 E2M1                            | FP4            | FP4                   |
+
+`fp4xfp4` runs every GEMM as a native MXFP4 GEMM and skips the FP4-to-FP8 weight
+expansion on AIV0. FP4 activations cannot multiply FP8 weights (`fp4xfp8` is
+unsupported), so shared experts also need FP4 weights in this mode. The example
+uses routed experts only and assumes `x` holds this rank's active tokens in
+floating point. `raw_l1` and `raw_l2` are pairs of packed weights and scales
+before the MegaMoE layout transform.
+
+```python
+import deep_gemm as dg
+import torch
+
+mma_type = 'fp4xfp4'
+buf = dg.SymmBuffer(group, num_experts, capacity, num_topk, hidden, intermediate_hidden,
+                    mma_type=mma_type)
+l1, l2 = dg.transform_weights_for_mega_moe(raw_l1, raw_l2, mma_type=mma_type)
+num_tokens = x.size(0)
+packed_x, x_sf = dg.quantize_mxfp4(x)
+buf.x[:num_tokens].copy_(packed_x)
+buf.x_sf[:num_tokens].copy_(x_sf)
+buf.topk_idx[:num_tokens].copy_(topk_idx)
+buf.topk_weights[:num_tokens].copy_(topk_weights)
+y = torch.empty((num_tokens, hidden), device=x.device, dtype=torch.bfloat16)
+dg.fp8_fp4_mega_moe(y, l1, l2, buf, activation_clamp=7.0)
+```
+
+MXFP4 data layout:
+
+- Values are E2M1 with one UE8M0 scale per K32 group. Each `int8` byte holds two
+  values with the even K index in the low nibble, and each `int16` holds two
+  scale bytes in K order.
+- Raw weights with logical shape `[..., N, K]` are `int8 [..., N, K/2]` plus
+  `int16 [..., N, K/64]`. Linear1 rows list all gate rows, then all up rows.
+  Routed weights carry a leading local expert dimension. Transform 2D shared
+  pairs the same way and pass them as `shared_l1_weights` and `shared_l2_weights`.
+
+What `fp4xfp4` changes:
+
+- Transform weights with the same `mma_type` as the buffer. Routed weights have
+  the same dtype and shape in both modes but different fragments and scale
+  exponents, so `fp8_fp4_mega_moe` rejects a mismatch.
+- The `x`, `l1_acts` and `l2_acts` views hold packed `int8` with half the FP8 row
+  bytes. Scale shapes and the BF16 combine payload are unchanged. Hidden must
+  stay a multiple of 512 and intermediate hidden a multiple of 256 and at least
+  512. The recipe is `(1, 1, 32)`.
+- SwiGLU quantizes each K32 group with scale `2**ceil(log2(max(amax, 1e-4) / 6))`
+  and rounds to nearest with ties to even. Routed experts apply the routing
+  weight first. `quantize_mxfp4` follows the same rule in FP32 and needs finite
+  input; callers with packed activations can copy them into `x` and `x_sf`.
+- `low_latency=True` still requires at most 4096 tokens per rank and unique
+  experts per token. Use `-1` to mask a route, and keep `low_latency` identical
+  across ranks.
+
+Rebuild the extension and validate on the target device before serving. The
+performance table below measures `fp8xfp4`, and W4A4 quantizes activations to four
+bits, so check model accuracy as well as both scheduling modes.
+
+```bash
+python tests/test_mega_moe_fp4.py --num-processes 2 --num-shared-experts 0 1 2
+```
+
 ### Utilities
 
 The library provides some utility functions besides the above kernels:
