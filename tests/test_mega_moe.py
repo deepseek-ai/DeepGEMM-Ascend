@@ -160,7 +160,8 @@ class MegaMoECase:
         buffer.topk_weights[:num_tokens].copy_(self.topk_weights)
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
 
-    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None):
+    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True,
+                  low_latency=None, num_ai_cores=None):
         out = self.y if out is None else out
         rms_weight = self.rms_weight if use_rms_norm else None
         deep_gemm.fp8_fp4_mega_moe(
@@ -169,7 +170,7 @@ class MegaMoECase:
             shared_l2_weights=self.transformed_shared_l2_weights,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
-            low_latency=low_latency)
+            low_latency=low_latency, num_ai_cores=num_ai_cores)
         return out
 
     def run_baseline(self, synchronize_compile=False):
@@ -232,7 +233,18 @@ def check_rms_api(case):
             raise AssertionError(f'Expected RuntimeError for invalid {name}')
 
 
-def check_correctness(case, num_runs, low_latency=None):
+def check_num_ai_cores_api(case):
+    active_cores = deep_gemm.get_num_sms()
+    for bad_cores in (0, -2, 1, active_cores - 1, active_cores + 2, 34):
+        try:
+            case.run_fused(num_ai_cores=bad_cores)
+        except RuntimeError as error:
+            assert 'num_ai_cores' in str(error), str(error)
+        else:
+            raise AssertionError(f'Expected RuntimeError for invalid num_ai_cores={bad_cores}')
+
+
+def check_correctness(case, num_runs, low_latency=None, num_ai_cores=None):
     buffer = case.buffer
     stats = torch.arange(buffer.num_experts // buffer.group.size(), device=case.y.device, dtype=torch.int32) + 17
     expected_stats = stats.clone()
@@ -242,24 +254,32 @@ def check_correctness(case, num_runs, low_latency=None):
         seed_offset = run_idx % 2 if run_idx < num_runs + 1 else 0
         case.create_inputs(case.y.size(0), seed_offset=seed_offset)
         case.y.fill_(float('nan'))
-        output = case.run_fused(stats, low_latency=low_latency)
+        output = case.run_fused(stats, low_latency=low_latency, num_ai_cores=num_ai_cores)
         if seed_offset not in references:
             if case.rms_weight is not None:
                 unnormalized = case.run_fused(out=torch.full_like(output, float('nan')), use_rms_norm=False,
-                                              low_latency=low_latency)
+                                              low_latency=low_latency, num_ai_cores=num_ai_cores)
                 check_output(output, unnormalized, case.rms_weight, case.rms_eps)
             if low_latency is None and seed_offset == 0:
                 if case.y.size(0) <= 4096:
                     for mode in (True, False):
-                        alt = case.run_fused(out=torch.full_like(output, float('nan')), low_latency=mode)
+                        alt = case.run_fused(out=torch.full_like(output, float('nan')),
+                                             low_latency=mode, num_ai_cores=num_ai_cores)
                         assert torch.equal(alt.view(torch.int16), output.view(torch.int16)), f'low_latency={mode} differs'
                 else:
                     try:
-                        case.run_fused(out=torch.full_like(output, float('nan')), low_latency=True)
+                        case.run_fused(out=torch.full_like(output, float('nan')),
+                                       low_latency=True, num_ai_cores=num_ai_cores)
                     except RuntimeError:
                         pass
                     else:
                         raise AssertionError('Expected RuntimeError for low_latency=True with num_tokens > 4096')
+            if num_ai_cores is None and seed_offset == 0:
+                active_cores = deep_gemm.get_num_sms()
+                for alt_cores in sorted({c for c in (20, active_cores) if c <= active_cores}):
+                    alt = case.run_fused(out=torch.full_like(output, float('nan')),
+                                         low_latency=low_latency, num_ai_cores=alt_cores)
+                    assert torch.equal(alt.view(torch.int16), output.view(torch.int16)), f'num_ai_cores={alt_cores} differs'
             if case.ep_buffer is not None:
                 check_output(output, case.run_baseline(synchronize_compile=True), case.rms_weight, case.rms_eps)
 
@@ -277,10 +297,10 @@ def check_correctness(case, num_runs, low_latency=None):
         assert torch.equal(stats, expected_stats), 'cumulative expert counts differ'
 
 
-def benchmark(case, skip_baseline_timing=False, low_latency=None):
+def benchmark(case, skip_baseline_timing=False, low_latency=None, num_ai_cores=None):
     profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
-    prof = profile(partial(case.run_fused, use_rms_norm=False, low_latency=low_latency))
-    on_us = profile(partial(case.run_fused, low_latency=low_latency)).dur_us if case.rms_weight is not None else 0.0
+    prof = profile(partial(case.run_fused, use_rms_norm=False, low_latency=low_latency, num_ai_cores=num_ai_cores))
+    on_us = profile(partial(case.run_fused, low_latency=low_latency, num_ai_cores=num_ai_cores)).dur_us if case.rms_weight is not None else 0.0
     baseline_us = 0.0
     if case.ep_buffer is not None and not skip_baseline_timing:
         kernel_names = ['dispatch_impl', 'dispatch_copy_epilogue_impl',
@@ -362,14 +382,18 @@ def test(local_rank, args):
             # Distribute cold compilation across local workers
             deep_gemm._C.set_dry_run(True)
             try:
+                active_cores = deep_gemm.get_num_sms()
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config[3])
-                    case.run_fused(low_latency=args.low_latency)
+                    case.run_fused(low_latency=args.low_latency, num_ai_cores=args.num_ai_cores)
                     if args.rms_norm:
-                        case.run_fused(use_rms_norm=False, low_latency=args.low_latency)
+                        case.run_fused(use_rms_norm=False, low_latency=args.low_latency, num_ai_cores=args.num_ai_cores)
                     if not args.skip_correctness and args.low_latency is None and config[3] <= 4096:
-                        case.run_fused(low_latency=True)
-                        case.run_fused(low_latency=False)
+                        case.run_fused(low_latency=True, num_ai_cores=args.num_ai_cores)
+                        case.run_fused(low_latency=False, num_ai_cores=args.num_ai_cores)
+                    if not args.skip_correctness and args.num_ai_cores is None:
+                        for alt_cores in sorted({c for c in (20, active_cores) if c <= active_cores}):
+                            case.run_fused(low_latency=args.low_latency, num_ai_cores=alt_cores)
             finally:
                 deep_gemm._C.set_dry_run(False)
             dist.barrier(group)
@@ -382,11 +406,15 @@ def test(local_rank, args):
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
                 if not args.skip_correctness:
-                    if case_idx == 1 and case.rms_weight is not None:
-                        check_rms_api(case)
-                    check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
+                    if case_idx == 1:
+                        check_num_ai_cores_api(case)
+                        if case.rms_weight is not None:
+                            check_rms_api(case)
+                    check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency,
+                                      num_ai_cores=args.num_ai_cores)
                 if not args.skip_prof:
-                    dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency), once_in_node=True)
+                    dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency,
+                                         num_ai_cores=args.num_ai_cores), once_in_node=True)
                 else:
                     dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
         finally:
@@ -423,6 +451,8 @@ if __name__ == '__main__':
                         help='routing distribution: uniform (default) or skew')
     parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='auto',
                         help='override low_latency mode (default: auto)')
+    parser.add_argument('--num-ai-cores', type=int, default=None,
+                        help='override MegaMoE launch AI core count (default: auto)')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
