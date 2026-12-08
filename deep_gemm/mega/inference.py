@@ -172,11 +172,15 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      fast_math: bool = True,
                      rms_weight: torch.Tensor | None = None,
                      *, rms_eps: float | None = None,
-                     low_latency: bool | None = None) -> None:
+                     low_latency: bool | None = None,
+                     num_ai_cores: int | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
+    If `num_ai_cores` is specified, it must be a positive even integer not exceeding the
+    device's active AI core count (up to 32); when omitted, 28-AIC devices default to 20 AI
+    cores in low-latency mode and all active AI cores otherwise.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
     _C.fp8_fp4_mega_moe(
@@ -192,5 +196,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency
+        rms_weight, rms_eps, low_latency, num_ai_cores
     )
