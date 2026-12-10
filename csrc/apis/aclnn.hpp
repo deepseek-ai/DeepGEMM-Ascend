@@ -288,7 +288,7 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
     uint64_t ws_size = 0;
     aclOpExecutor* executor = nullptr;
     DJ_ACL_CHECK(aclnnGemmSyrkGetWorkspaceSize(
-        t_a, t_d, nullptr, zero, false, "full", &ws_size, &executor
+        t_a, t_d, nullptr, zero, false, "full", static_cast<int8_t>(0), &ws_size, &executor
     ));
 
     void* ws_ptr = nullptr;

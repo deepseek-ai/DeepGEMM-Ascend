@@ -10,15 +10,18 @@ using namespace layout::mega_mhc;
 
 template <
     uint32_t SHAPE_K, uint32_t NORM_BLOCK_H, uint32_t kNumL1CoeffStages,
-    bool kIsSFRowMajor = false, bool kStoreBF16 = true, bool kStoreFP8 = true,
+    bool kIsSFRowMajorFP4 = false, bool kIsSFRowMajorFP8 = false,
+    bool kStoreBF16 = true, bool kStoreFP8 = false, bool kStoreFP4 = true,
     uint32_t kEpilogueBlockM = 16, bool kMixOnTailAIVs = false,
-    uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false
+    uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false,
+    uint32_t kNumAICores = deep_gemm::kNumAICores, uint32_t kNumKSplits = layout::mega_mhc::kNumKSplits
 >
 __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
     static_assert(BLOCK_M == 16 or BLOCK_M == 32);
     static_assert(kEpilogueBlockM == 8 or kEpilogueBlockM == 16);
+    static_assert(kNumAICores % kNumKSplits == 0 and ((kNumAICores / kNumKSplits) * BLOCK_M) % kWorkspaceBlockM == 0);
     constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
-    static_assert(kStoreBF16 or kStoreFP8);
+    static_assert(kStoreBF16 or kStoreFP8 or kStoreFP4);
     asc_init();
     const auto& args = get_replicated_args<KernelArgs>();
     const auto &gm_residual = args.gm_residual, &gm_layer_input = args.gm_layer_input;
@@ -28,6 +31,11 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
     const auto& norm_args = args.norm_args;
     const auto& mix_args = args.mix_args;
     const uint32_t shape_m = norm_args.shape_m;
+
+    // Topology of the AI core count this JIT variant was compiled for
+    constexpr uint32_t kNumAICoresPerSplit = kNumAICores / kNumKSplits;
+    constexpr uint32_t kNumAIVCores = kNumAICores * kNumSubAIVs;
+    constexpr uint32_t kNumTokensPerChunk = kNumPrenormL0CBytes / (BLOCK_N * sizeof(float)) * kNumAICoresPerSplit;
 
     constexpr uint32_t SHAPE_H = SHAPE_K / kNumRoutes;
     static_assert(NORM_BLOCK_H > 0 and SHAPE_H % NORM_BLOCK_H == 0 and NORM_BLOCK_H % BLOCK_H == 0);
@@ -98,7 +106,7 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
     constexpr uint32_t kFFTSChunkFlagOffset = 0;
 
     // Workspace for Prenorm partials and HC/RMS square sums
-    const MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits> workspace_layout(shape_m);
+    const MegaHCWorkspaceLayout<kNumHCOutputs> workspace_layout(shape_m, kNumKSplits);
     const gm_ptr<float> gm_prenorm(kNumHCOutputs, reinterpret_cast<uintptr_t>(workspace_layout.prenorm.get_ptr(workspace)));
     const gm_ptr<float> gm_sqr_sum(1, reinterpret_cast<uintptr_t>(workspace_layout.hc_sqr_sum.get_ptr(workspace)));
     const gm_ptr<float> gm_rms_sqr_sum(1, reinterpret_cast<uintptr_t>(workspace_layout.rms_sqr_sum.get_ptr(workspace)));
@@ -479,12 +487,13 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
         // RMS groups contain whole producer stores and whole epilogue tasks
         constexpr uint32_t kRMSSqrSumBlockM = kEpilogueBlockM > SUB_BLOCK_M ? kEpilogueBlockM : SUB_BLOCK_M;
         static_assert(kRMSSqrSumBlockM % SUB_BLOCK_M == 0 and kRMSSqrSumBlockM % kEpilogueBlockM == 0 and kSqrSumMStride % kRMSSqrSumBlockM == 0);
-        static_assert(not kSplitNormQuant or (kStoreBF16 and kStoreFP8));
+        static_assert(not kSplitNormQuant or (kStoreBF16 and (kStoreFP8 or kStoreFP4)));
         // Place epilogue storage and buffer IDs after the main AIV workspace
         constexpr uint32_t kNormQuantBudgetPerMainStep = SUB_BLOCK_M * BLOCK_H;
         using NormQuant = NormQuantEpilogue<
             SHAPE_H, kEpilogueBlockM, NORM_BLOCK_H, BLOCK_H, kNumKSplits, kUBEndOffset,
-            kNumAIVCores, kBufEndOffset, kIsSFRowMajor, kStoreBF16, kStoreFP8, kRMSSqrSumBlockM, kSplitNormQuant>;
+            kNumAIVCores, kBufEndOffset, kIsSFRowMajorFP4, kIsSFRowMajorFP8,
+            kStoreBF16, kStoreFP8, kStoreFP4, kRMSSqrSumBlockM, kSplitNormQuant>;
         using Mix = MixEpilogue<
             SHAPE_H, kNumHCOutputs, kEpilogueBlockM, kNumRoutes, kNumKSplits,
             kNumAIVCores, aligned(NormQuant::get_ub_end_offset(), sizeof(vector_float))>;

@@ -11,8 +11,8 @@ using namespace layout::mega_mhc;
 template <
     uint32_t SHAPE_H, uint32_t BLOCK_M, uint32_t BLOCK_H, uint32_t SUB_BLOCK_H,
     uint32_t kNumKSplits, uint32_t kMainUBEndOffset, uint32_t kNumAIVCores,
-    uint32_t kBufOffset, bool kIsSFRowMajor,
-    bool kStoreBF16, bool kStoreFP8, uint32_t kRMSSqrSumBlockM, bool kSplitNormQuant
+    uint32_t kBufOffset, bool kIsSFRowMajorFP4, bool kIsSFRowMajorFP8,
+    bool kStoreBF16, bool kStoreFP8, bool kStoreFP4, uint32_t kRMSSqrSumBlockM, bool kSplitNormQuant
 >
 struct NormQuantEpilogue {
     // Computation and task partitioning
@@ -21,10 +21,11 @@ struct NormQuantEpilogue {
     static constexpr uint32_t kNumTasksPerMBlock = kNumHBlocks;
     static constexpr uint32_t kNumStepsPerTask = BLOCK_M;
 
-    // Block Y and FP8 reuse the main UB region after its final stores complete
+    // Block Y and quant outputs reuse the main UB region after its final stores complete
     static constexpr ub_ptr<bfloat16_t> ub_block_y{BLOCK_M, BLOCK_H};
-    static constexpr ub_ptr<float8_e4m3_t> ub_block_fp8{BLOCK_M, BLOCK_H, ub_block_y.offset(1)};
-    static constexpr uint32_t kUBOffset = aligned(kMainUBEndOffset > ub_block_fp8.offset(1) ? kMainUBEndOffset : ub_block_fp8.offset(1), sizeof(vector_float));
+    static constexpr ub_ptr<uint8_t> ub_block_fp8{BLOCK_M, BLOCK_H, ub_block_y.offset(1)};
+    static constexpr ub_ptr<uint8_t> ub_block_fp4{BLOCK_M, BLOCK_H / 2, ub_block_fp8.offset(1)};
+    static constexpr uint32_t kUBOffset = aligned(kMainUBEndOffset > ub_block_fp4.offset(1) ? kMainUBEndOffset : ub_block_fp4.offset(1), sizeof(vector_float));
 
     // Y buffers and stages
     static constexpr uint32_t kNumYBF16Stages = 4;
@@ -39,20 +40,26 @@ struct NormQuantEpilogue {
     // Quant output buffers and stages
     static constexpr uint32_t kNumSFStages = 2;
     static constexpr uint32_t kNumSFPairsPerRow = BLOCK_H / MX_SF_DIVISOR;
-    static constexpr uint32_t kNumYFP8Stages = kNumYBF16Stages;
-    static constexpr ub_ptr<float8_e4m3_t> ub_y_fp8{1, BLOCK_H, ub_rms_sqr_sum.offset(kNumRMSSqrSumStages)};
-    static constexpr ub_ptr<uint16_t> ub_y_sf{kIsSFRowMajor ? BLOCK_M : kNumSFPairsPerRow,
-        aligned(kIsSFRowMajor ? kNumSFPairsPerRow : BLOCK_M, kDataBlockBytes / sizeof(uint16_t)), ub_y_fp8.offset(kNumYFP8Stages)};
-    static constexpr uint32_t kSFStride = kIsSFRowMajor ? 1 : ub_y_sf.shape_n;
-    static constexpr uint32_t kSFRowStride = kIsSFRowMajor ? ub_y_sf.shape_n : 1;
+    static constexpr uint32_t kNumYFP4Stages = kNumYBF16Stages;
+    static constexpr ub_ptr<uint8_t> ub_y_fp8{1, BLOCK_H, ub_rms_sqr_sum.offset(kNumRMSSqrSumStages)};
+    static constexpr ub_ptr<uint8_t> ub_y_fp4{1, BLOCK_H / 2, ub_y_fp8.offset(kNumYFP4Stages)};
+    static constexpr ub_ptr<uint16_t> ub_y_sf_fp8{kIsSFRowMajorFP8 ? BLOCK_M : kNumSFPairsPerRow,
+        aligned(kIsSFRowMajorFP8 ? kNumSFPairsPerRow : BLOCK_M, kDataBlockBytes / sizeof(uint16_t)), ub_y_fp4.offset(kNumYFP4Stages)};
+    static constexpr ub_ptr<uint16_t> ub_y_sf{kIsSFRowMajorFP4 ? BLOCK_M : kNumSFPairsPerRow,
+        aligned(kIsSFRowMajorFP4 ? kNumSFPairsPerRow : BLOCK_M, kDataBlockBytes / sizeof(uint16_t)), ub_y_sf_fp8.offset(kNumSFStages)};
+    static constexpr uint32_t kSFStrideFP8 = kIsSFRowMajorFP8 ? 1 : ub_y_sf_fp8.shape_n;
+    static constexpr uint32_t kSFRowStrideFP8 = kIsSFRowMajorFP8 ? ub_y_sf_fp8.shape_n : 1;
+    static constexpr uint32_t kSFStride = kIsSFRowMajorFP4 ? 1 : ub_y_sf.shape_n;
+    static constexpr uint32_t kSFRowStride = kIsSFRowMajorFP4 ? ub_y_sf.shape_n : 1;
 
     // Buffer IDs and capacity constraints
-    // Y and FP8 share one ID through the load, compute and store sequence
-    static constexpr uint32_t kYFP8BufOffset = kBufOffset;
-    static constexpr uint32_t kYBF16BufOffset = kYFP8BufOffset;
-    static constexpr uint32_t kRMSSqrSumBufOffset = kYFP8BufOffset + kNumYFP8Stages;
+    // Y and both quant outputs share one ID through the load, compute and store sequence
+    static constexpr uint32_t kYFP4BufOffset = kBufOffset;
+    static constexpr uint32_t kYBF16BufOffset = kYFP4BufOffset;
+    static constexpr uint32_t kRMSSqrSumBufOffset = kYFP4BufOffset + kNumYFP4Stages;
     static constexpr uint32_t kSFBufOffset = kRMSSqrSumBufOffset + kNumRMSSqrSumStages;
-    static constexpr uint32_t kRMSNormWeightBufOffset = kSFBufOffset + kNumSFStages;
+    static constexpr uint32_t kSFFP8BufOffset = kSFBufOffset + kNumSFStages;
+    static constexpr uint32_t kRMSNormWeightBufOffset = kSFFP8BufOffset + kNumSFStages;
 
     // Block mode borrows row slot 1 only for the early BF16 store
     // Row slot 0 remains held through block Norm/Quant and the final MTE3 store
@@ -67,6 +74,7 @@ struct NormQuantEpilogue {
     static_assert(kBufEndOffset <= 32);
     // The prefetch window must not reuse an RMS slot before its last row is consumed
     static_assert(kNumYBF16Stages <= (kNumRMSSqrSumStages - 1) * kNumStepsPerTask + 1);
+    static_assert(not kSplitNormQuant or (kStoreBF16 and (kStoreFP8 or kStoreFP4)));
 
     __aicore__ static constexpr uint32_t get_ub_end_offset() { return kUBEndOffset; }
 
@@ -75,8 +83,10 @@ struct NormQuantEpilogue {
     uint32_t aiv_idx;
     gm_ptr<bfloat16_t> gm_y_bf16;
     gm_ptr<bfloat16_t> gm_rmsnorm_weight;
-    gm_ptr<float8_e4m3_t> gm_y_fp8;
-    gm_ptr<uint16_t, kIsSFRowMajor ? Major::K : Major::MN> gm_y_sf;
+    gm_ptr<NormArgs::fp8_t> gm_y_fp8;
+    gm_ptr<NormArgs::fp4_t> gm_y_fp4;
+    gm_ptr<uint16_t, kIsSFRowMajorFP8 ? Major::K : Major::MN> gm_y_sf_fp8;
+    gm_ptr<uint16_t, kIsSFRowMajorFP4 ? Major::K : Major::MN> gm_y_sf;
     gm_ptr<float> gm_rms_sqr_sum;
     float rmsnorm_eps;
     float rmsnorm_scale;
@@ -89,8 +99,9 @@ struct NormQuantEpilogue {
 
     __aicore__ NormQuantEpilogue(const NormArgs& args, uint32_t shape_m, uint32_t aiv_idx, gm_ptr<float> gm_rms_sqr_sum)
         : shape_m(shape_m), aiv_idx(aiv_idx), gm_y_bf16(args.y_bf16), gm_rmsnorm_weight(args.weight),
-          gm_y_fp8(args.y_fp8), gm_y_sf(args.y_sf_stride, args.y_sf.addr), gm_rms_sqr_sum(gm_rms_sqr_sum),
-          rmsnorm_eps(args.eps), rmsnorm_scale(args.scale) {}
+          gm_y_fp8(args.y_fp8), gm_y_fp4(args.y_fp4),
+          gm_y_sf_fp8(args.y_fp8_sf_stride, args.y_fp8_sf.addr), gm_y_sf(args.y_sf_stride, args.y_sf.addr),
+          gm_rms_sqr_sum(gm_rms_sqr_sum), rmsnorm_eps(args.eps), rmsnorm_scale(args.scale) {}
 
     __aicore__ inline bool has_ready_steps() const {
         return aiv_idx + norm_quant_step_idx / kNumStepsPerTask * kNumAIVCores < num_ready_tasks;
@@ -154,11 +165,22 @@ struct NormQuantEpilogue {
         prefetch(kNumYBF16Stages);
     }
 
+    __aicore__ inline void store_sf_fp8_ub2gm(uint32_t m_idx, uint32_t h_idx, uint32_t stage_idx) {
+        const uint32_t sub_m_idx = m_idx % BLOCK_M;
+        asc_lock(PIPE_MTE3, kSFFP8BufOffset + stage_idx);
+        asc_copy_ub2gm_align(gm_y_sf_fp8.index(m_idx - sub_m_idx, h_idx / MX_SF_DIVISOR).ptr(), ub_y_sf_fp8[stage_idx].ptr(),
+                             kIsSFRowMajorFP8 ? sub_m_idx + 1 : kNumSFPairsPerRow,
+                             (kIsSFRowMajorFP8 ? kNumSFPairsPerRow : sub_m_idx + 1) * sizeof(uint16_t),
+                             asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, gm_y_sf_fp8.stride_outer * sizeof(uint16_t),
+                             ub_y_sf_fp8.shape_n * sizeof(uint16_t));
+        asc_unlock(PIPE_MTE3, kSFFP8BufOffset + stage_idx);
+    }
+
     __aicore__ inline void store_sf_ub2gm(uint32_t m_idx, uint32_t h_idx, uint32_t stage_idx) {
         const uint32_t sub_m_idx = m_idx % BLOCK_M;
         asc_lock(PIPE_MTE3, kSFBufOffset + stage_idx);
         asc_copy_ub2gm_align(gm_y_sf.index(m_idx - sub_m_idx, h_idx / MX_SF_DIVISOR).ptr(), ub_y_sf[stage_idx].ptr(),
-                             kIsSFRowMajor ? sub_m_idx + 1 : kNumSFPairsPerRow, (kIsSFRowMajor ? kNumSFPairsPerRow : sub_m_idx + 1) * sizeof(uint16_t),
+                             kIsSFRowMajorFP4 ? sub_m_idx + 1 : kNumSFPairsPerRow, (kIsSFRowMajorFP4 ? kNumSFPairsPerRow : sub_m_idx + 1) * sizeof(uint16_t),
                              asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, gm_y_sf.stride_outer * sizeof(uint16_t), ub_y_sf.shape_n * sizeof(uint16_t));
         asc_unlock(PIPE_MTE3, kSFBufOffset + stage_idx);
     }
@@ -174,7 +196,7 @@ struct NormQuantEpilogue {
         const uint32_t sub_m_idx = norm_quant_step_idx % BLOCK_M;
         const uint32_t m_idx = task_idx / kNumHBlocks * BLOCK_M + sub_m_idx;
         if (m_idx >= shape_m) {
-            // Match prefetch tail skipping to keep Y/FP8 stages aligned
+            // Match prefetch tail skipping to keep Y/quant stages aligned
             norm_quant_step_idx = (task_idx_in_core + 1) * kNumStepsPerTask;
             return;
         }
@@ -182,12 +204,13 @@ struct NormQuantEpilogue {
         // Select storage and row count once; the rest shares one compute/store sequence
         static_assert(BLOCK_M * kDataBlockBytes <= BLOCK_H * sizeof(bfloat16_t));
         const uint32_t num_rows = use_block ? BLOCK_M : 1;
-        const uint32_t stage_idx = use_block ? 0 : norm_quant_step_idx % kNumYFP8Stages;
+        const uint32_t stage_idx = use_block ? 0 : norm_quant_step_idx % kNumYFP4Stages;
         const uint32_t h_idx = task_idx % kNumHBlocks * BLOCK_H;
         const uint32_t rms_stage_idx = task_idx_in_core % kNumRMSSqrSumStages;
         const uint32_t sf_stage_idx = task_idx_in_core % kNumSFStages;
         const auto ub_y_bf16_ptr = use_block ? ub_block_y.ptr() : ub_y_bf16[stage_idx].ptr();
         const auto ub_y_fp8_ptr = use_block ? ub_block_fp8.ptr() : ub_y_fp8[stage_idx].ptr();
+        const auto ub_y_fp4_ptr = use_block ? ub_block_fp4.ptr() : ub_y_fp4[stage_idx].ptr();
         const auto ub_rms_scale_ptr = ub_rms_sqr_sum[rms_stage_idx].ptr() + sub_m_idx;
         const uint32_t rms_sqr_sum_buf_id = kRMSSqrSumBufOffset + rms_stage_idx;
 
@@ -208,65 +231,111 @@ struct NormQuantEpilogue {
             asc_unlock(PIPE_V, rms_sqr_sum_buf_id);
         }
 
-        // Normalize and quantize Y; input Y and FP8 share one buffer ID
-        asc_lock(PIPE_V, kYFP8BufOffset + stage_idx);
+        // Normalize and quantize Y; input Y and quant outputs share one buffer ID
+        asc_lock(PIPE_V, kYFP4BufOffset + stage_idx);
         asc_lock(PIPE_V, kRMSNormWeightBufOffset);
         asc_lock(PIPE_V, rms_sqr_sum_buf_id);
-        kStoreFP8 ? asc_lock(PIPE_V, kSFBufOffset + sf_stage_idx) : void();
+        kStoreFP8 ? asc_lock(PIPE_V, kSFFP8BufOffset + sf_stage_idx) : void();
+        kStoreFP4 ? asc_lock(PIPE_V, kSFBufOffset + sf_stage_idx) : void();
         if (use_block) {
             // amax/inverse scales reuse row Y stage 0, protected by the outer slot-0 lock
             // The separate slot-1 ID below publishes BF16 readiness; it does not own amax
             if constexpr (kSplitNormQuant) {
                 static_assert(BLOCK_H / (2 * SUB_BLOCK_H) * BLOCK_M * kDataBlockBytes <= BLOCK_H * sizeof(bfloat16_t));
                 asc_lock(PIPE_V, kBlockYBF16StoreBufId);
-                vf_norm_quant_block<
-                    BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP8, kSFRowStride,
-                    /*kNormalize=*/true, /*kPrepareQuant=*/false, /*kApplyQuant=*/false>(
-                    ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
-                    ub_y_fp8_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+                // The normalize pass is format-independent; keep the amax slice for the first format's prepare
+                if constexpr (kStoreFP8)
+                    vf_norm_quant_block<BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStrideFP8, QuantFormat::FP8, kSFRowStrideFP8,
+                                        /*kNormalize=*/true, /*kPrepareQuant=*/false, /*kApplyQuant=*/false>(
+                        ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
+                        ub_y_fp8_ptr, ub_y_sf_fp8[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+                else
+                    vf_norm_quant_block<BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, QuantFormat::FP4, kSFRowStride,
+                                        /*kNormalize=*/true, /*kPrepareQuant=*/false, /*kApplyQuant=*/false>(
+                        ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
+                        ub_y_fp4_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
                 asc_unlock(PIPE_V, kBlockYBF16StoreBufId);
                 asc_lock(PIPE_MTE3, kBlockYBF16StoreBufId);
                 copy_ub_to_gm(gm_y_bf16.index(m_idx, h_idx).ptr(), ub_y_bf16_ptr, num_rows, BLOCK_H,
                               SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
                 asc_unlock(PIPE_MTE3, kBlockYBF16StoreBufId);
-                vf_norm_quant_block<
-                    BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP8, kSFRowStride,
-                    /*kNormalize=*/false, /*kPrepareQuant=*/true, /*kApplyQuant=*/false>(
-                    ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
-                    ub_y_fp8_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
-                asc_unlock(PIPE_V, kSFBufOffset + sf_stage_idx);
-                store_sf_ub2gm(m_idx + num_rows - 1, h_idx, sf_stage_idx);
-                vf_norm_quant_block<
-                    BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP8, kSFRowStride,
-                    /*kNormalize=*/false, /*kPrepareQuant=*/false, /*kApplyQuant=*/true>(
-                    ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
-                    ub_y_fp8_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+                if constexpr (kStoreFP8) {
+                    vf_norm_quant_block<BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStrideFP8, QuantFormat::FP8, kSFRowStrideFP8,
+                                        /*kNormalize=*/false, /*kPrepareQuant=*/true, /*kApplyQuant=*/false, /*kAmaxFromY=*/false>(
+                        ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
+                        ub_y_fp8_ptr, ub_y_sf_fp8[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+                    asc_unlock(PIPE_V, kSFFP8BufOffset + sf_stage_idx);
+                    store_sf_fp8_ub2gm(m_idx + num_rows - 1, h_idx, sf_stage_idx);
+                    vf_norm_quant_block<BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStrideFP8, QuantFormat::FP8, kSFRowStrideFP8,
+                                        /*kNormalize=*/false, /*kPrepareQuant=*/false, /*kApplyQuant=*/true>(
+                        ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
+                        ub_y_fp8_ptr, ub_y_sf_fp8[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+                }
+                if constexpr (kStoreFP4) {
+                    vf_norm_quant_block<BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, QuantFormat::FP4, kSFRowStride,
+                                        /*kNormalize=*/false, /*kPrepareQuant=*/true, /*kApplyQuant=*/false, /*kAmaxFromY=*/kStoreFP8>(
+                        ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
+                        ub_y_fp4_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+                    asc_unlock(PIPE_V, kSFBufOffset + sf_stage_idx);
+                    store_sf_ub2gm(m_idx + num_rows - 1, h_idx, sf_stage_idx);
+                    vf_norm_quant_block<BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, QuantFormat::FP4, kSFRowStride,
+                                        /*kNormalize=*/false, /*kPrepareQuant=*/false, /*kApplyQuant=*/true>(
+                        ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
+                        ub_y_fp4_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+                }
             } else {
-                vf_norm_quant_block<BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP8, kSFRowStride>(
-                    ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
-                    ub_y_fp8_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+                if constexpr (kStoreFP8)
+                    vf_norm_quant_block<BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStrideFP8, QuantFormat::FP8, kSFRowStrideFP8>(
+                        ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
+                        ub_y_fp8_ptr, ub_y_sf_fp8[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+                if constexpr (kStoreFP4)
+                    vf_norm_quant_block<BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, QuantFormat::FP4, kSFRowStride,
+                                        /*kNormalize=*/not kStoreFP8, /*kPrepareQuant=*/true, /*kApplyQuant=*/true, /*kAmaxFromY=*/kStoreFP8>(
+                        ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
+                        ub_y_fp4_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+                if constexpr (not (kStoreFP8 or kStoreFP4))
+                    vf_norm_quant_block<BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, QuantFormat::FP4, kSFRowStride,
+                                        /*kNormalize=*/true, /*kPrepareQuant=*/false, /*kApplyQuant=*/false>(
+                        ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
+                        ub_y_fp4_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
             }
         } else {
-            vf_norm_quant_row<BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP8>(
-                ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx, ub_y_fp8_ptr,
-                ub_y_sf[sf_stage_idx].ptr(), sub_m_idx * kSFRowStride);
+            if constexpr (kStoreFP8)
+                vf_norm_quant_row<BLOCK_H, SUB_BLOCK_H, kSFStrideFP8, QuantFormat::FP8, /*kNormalize=*/true>(
+                    ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx, ub_y_fp8_ptr,
+                    ub_y_sf_fp8[sf_stage_idx].ptr(), sub_m_idx * kSFRowStrideFP8);
+            if constexpr (kStoreFP4)
+                vf_norm_quant_row<BLOCK_H, SUB_BLOCK_H, kSFStride, QuantFormat::FP4, /*kNormalize=*/not kStoreFP8>(
+                    ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx, ub_y_fp4_ptr,
+                    ub_y_sf[sf_stage_idx].ptr(), sub_m_idx * kSFRowStride);
+            if constexpr (not (kStoreFP8 or kStoreFP4))
+                vf_norm_quant_row<BLOCK_H, SUB_BLOCK_H, kSFStride, QuantFormat::FP4,
+                                  /*kNormalize=*/true, /*kQuantize=*/false>(
+                    ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx, ub_y_fp4_ptr,
+                    ub_y_sf[sf_stage_idx].ptr(), sub_m_idx * kSFRowStride);
         }
-        (kStoreFP8 and not (kSplitNormQuant and use_block)) ? asc_unlock(PIPE_V, kSFBufOffset + sf_stage_idx) : void();
+        (kStoreFP8 and not (kSplitNormQuant and use_block)) ? asc_unlock(PIPE_V, kSFFP8BufOffset + sf_stage_idx) : void();
+        (kStoreFP4 and not (kSplitNormQuant and use_block)) ? asc_unlock(PIPE_V, kSFBufOffset + sf_stage_idx) : void();
         asc_unlock(PIPE_V, rms_sqr_sum_buf_id);
         asc_unlock(PIPE_V, kRMSNormWeightBufOffset);
-        asc_unlock(PIPE_V, kYFP8BufOffset + stage_idx);
+        asc_unlock(PIPE_V, kYFP4BufOffset + stage_idx);
 
-        // Store the requested BF16/FP8 outputs
-        asc_lock(PIPE_MTE3, kYFP8BufOffset + stage_idx);
-        kStoreFP8 ? copy_ub_to_gm(gm_y_fp8.index(m_idx, h_idx).ptr(), ub_y_fp8_ptr, num_rows, BLOCK_H,
-                                  SHAPE_H, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM) : void();
+        // Store the requested BF16/FP8/FP4 outputs
+        asc_lock(PIPE_MTE3, kYFP4BufOffset + stage_idx);
+        kStoreFP8 ? copy_ub_to_gm(gm_y_fp8.index(m_idx, h_idx).template ptr<uint8_t>(), ub_y_fp8_ptr,
+                                  num_rows, BLOCK_H, SHAPE_H, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM) : void();
+        kStoreFP4 ? copy_ub_to_gm(gm_y_fp4.index(m_idx, h_idx).template ptr<uint8_t>(), ub_y_fp4_ptr,
+                                  num_rows, BLOCK_H / 2, SHAPE_H / 2,
+                                  asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM) : void();
         (kStoreBF16 and not (kSplitNormQuant and use_block)) ? copy_ub_to_gm(gm_y_bf16.index(m_idx, h_idx).ptr(), ub_y_bf16_ptr, num_rows, BLOCK_H,
                                   SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM) : void();
         // MTE3 FIFO also completes the early block BF16 store before slot 0 is reused
-        asc_unlock(PIPE_MTE3, kYFP8BufOffset + stage_idx);
+        asc_unlock(PIPE_MTE3, kYFP4BufOffset + stage_idx);
 
         // Store accumulated SF after the block's final valid row
         if (kStoreFP8 and not (kSplitNormQuant and use_block) and (sub_m_idx + num_rows == BLOCK_M or m_idx + num_rows == shape_m))
+            store_sf_fp8_ub2gm(m_idx + num_rows - 1, h_idx, sf_stage_idx);
+        if (kStoreFP4 and not (kSplitNormQuant and use_block) and (sub_m_idx + num_rows == BLOCK_M or m_idx + num_rows == shape_m))
             store_sf_ub2gm(m_idx + num_rows - 1, h_idx, sf_stage_idx);
 
         norm_quant_step_idx += num_rows;

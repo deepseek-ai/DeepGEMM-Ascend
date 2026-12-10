@@ -19,14 +19,18 @@ constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
 constexpr uint32_t BLOCK_H = BLOCK_K / kNumRoutes;
 constexpr uint32_t kNumKSplits = 8;
 
-// Split-K partitions
-static_assert(kNumKSplits > 0 && kNumAICores >= kNumKSplits && kNumAICores % kNumKSplits == 0);
-constexpr uint32_t kNumAIVCores = kNumAICores * kNumSubAIVs;
-constexpr uint32_t kNumAICoresPerSplit = kNumAICores / kNumKSplits;
-
 // Fixed Prenorm L0C residency budget per AIC, independent of the M block size
 constexpr uint32_t kNumPrenormL0CBytes = 32 * 1024;
-constexpr uint32_t kNumTokensPerChunk = kNumPrenormL0CBytes / (BLOCK_N * sizeof(float)) * kNumAICoresPerSplit;
+
+// Leave an even number of AIC per split so each core's M stride covers whole 64-row
+// workspace blocks; the kernel is JIT-specialized for the device's core count.
+constexpr __aicore__ uint32_t get_num_k_splits(uint32_t num_ai_cores) {
+    for (uint32_t num_splits = kNumKSplits; num_splits > 1; num_splits /= 2) {
+        if (num_ai_cores % (2 * num_splits) == 0)
+            return num_splits;
+    }
+    return 1;
+}
 
 // Host/device argument packs for the Mix and Norm/Quant consumers
 struct MixArgs {
@@ -43,13 +47,16 @@ struct MixArgs {
 };
 
 struct NormArgs {
-    // Host storage types have the same ABI as the device BF16/FP8 types
+    // Host storage types have the same ABI as the device BF16/FP4 types.
+    // Packed FP4 keeps two E2M1 values per byte along H; stride_outer is the packed row stride in bytes (H/2).
 #ifdef __CCE__
     using bf16_t = bfloat16_t;
     using fp8_t = float8_e4m3_t;
+    using fp4_t = float4_e2m1x2_t;
 #else
     using bf16_t = uint16_t;
     using fp8_t = uint8_t;
+    using fp4_t = uint8_t;
 #endif
 
     uint32_t shape_m;
@@ -59,7 +66,11 @@ struct NormArgs {
     float scale;
     gm_ptr<bf16_t> y_bf16;
     gm_ptr<fp8_t> y_fp8;
-    // SF packs two UE8M0 scales per uint16_t; stride is the non-contiguous dimension's stride in elements
+    gm_ptr<fp4_t> y_fp4;
+    // SF packs two UE8M0 scales per uint16_t; stride is the non-contiguous dimension's stride in elements.
+    // MXFP8 and MXFP4 use different scale divisors (448 vs 7.25), so each output has its own SF tensor.
+    gm_ptr<uint16_t> y_fp8_sf;
+    uint32_t y_fp8_sf_stride;
     gm_ptr<uint16_t> y_sf;
     uint32_t y_sf_stride;
 };
@@ -111,7 +122,7 @@ constexpr __aicore__ uint32_t get_sqr_sum_m_stride_bytes() {
 
 // Prenorm [ceil(M/64), splits, 64, N], then HC [ceil(M/64), splits, 64]
 // RMS reserves the same capacity as HC, packed into smaller M groups by the kernel
-template <uint32_t SHAPE_N, uint32_t kNumKSplits>
+template <uint32_t SHAPE_N>
 struct MegaHCWorkspaceLayout {
     const uint64_t num_rows;
     const WorkspaceBuffer prenorm{0, num_rows * SHAPE_N};
@@ -119,8 +130,8 @@ struct MegaHCWorkspaceLayout {
     const WorkspaceBuffer rms_sqr_sum{hc_sqr_sum.offset + hc_sqr_sum.num_elements, num_rows};
     const uint64_t num_bytes = (rms_sqr_sum.offset + rms_sqr_sum.num_elements) * sizeof(float);
 
-    constexpr __aicore__ explicit MegaHCWorkspaceLayout(uint32_t shape_m)
-        : num_rows(((uint64_t(shape_m) + kWorkspaceBlockM - 1) / kWorkspaceBlockM) * kNumKSplits * kWorkspaceBlockM) {}
+    constexpr __aicore__ MegaHCWorkspaceLayout(uint32_t shape_m, uint32_t num_splits)
+        : num_rows(((uint64_t(shape_m) + kWorkspaceBlockM - 1) / kWorkspaceBlockM) * num_splits * kWorkspaceBlockM) {}
 };
 
 } // namespace deep_gemm::layout::mega_mhc
