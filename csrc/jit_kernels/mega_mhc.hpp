@@ -57,13 +57,15 @@ static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residua
                             float sinkhorn_eps, int num_sinkhorn_iters,
                             const torch::Tensor& shifted_prev_mix,
                             const torch::Tensor& rmsnorm_weight, float rmsnorm_eps, float rmsnorm_scale,
-                            const std::optional<torch::Tensor>& y_bf16, const std::optional<torch::Tensor>& y_fp4,
-                            const std::optional<torch::Tensor>& y_sf) {
+                            const std::optional<torch::Tensor>& y_bf16, const std::optional<torch::Tensor>& y_fp8,
+                            const std::optional<torch::Tensor>& y_fp4,
+                            const std::optional<torch::Tensor>& y_fp8_sf, const std::optional<torch::Tensor>& y_sf) {
     using namespace layout::mega_mhc;
 
     const auto shape_m = x.size(0);
     const auto shape_h = x.size(1);
-    const bool is_sf_row_major = y_sf.has_value() && y_sf->stride(1) == 1;
+    const bool is_sf_row_major_fp4 = y_sf.has_value() && y_sf->stride(1) == 1;
+    const bool is_sf_row_major_fp8 = y_fp8_sf.has_value() && y_fp8_sf->stride(1) == 1;
     const c10::OptionalDeviceGuard device_guard(x.is_meta() ? std::nullopt : std::make_optional(x.device()));
     const uint32_t num_ai_cores = runtime->get_num_sms();
     DJ_HOST_ASSERT(num_ai_cores == kNumAICores);
@@ -77,17 +79,18 @@ static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residua
     const uint32_t num_l1_coeff_stages = ceil_div(std::min<int64_t>(shape_m, kNumTokensPerChunk), kNumAICoresPerSplit * block_m);
     DJ_HOST_ASSERT(not mix_on_tail_aivs or shape_m <= kNumTokensPerChunk);
     // Keep early BF16/SF stores independent of the RMS workspace layout
-    const bool split_norm_quant = y_bf16.has_value() and y_fp4.has_value() and mix_on_tail_aivs;
+    const bool split_norm_quant = y_bf16.has_value() and (y_fp8.has_value() or y_fp4.has_value()) and mix_on_tail_aivs;
     const bool full_m_blocks = shape_m % block_m == 0;
     const auto code = std::format(R"(
 #include <deep_gemm/mega_mhc.hpp>
 
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_mhc::mega_mhc_kernel<
-        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 )", shape_h * kNumRoutes, norm_block_h, num_l1_coeff_stages,
-        is_sf_row_major, y_bf16.has_value(), y_fp4.has_value(), epilogue_block_m, mix_on_tail_aivs, block_m, split_norm_quant, full_m_blocks);
+        is_sf_row_major_fp4, is_sf_row_major_fp8, y_bf16.has_value(), y_fp8.has_value(), y_fp4.has_value(),
+        epilogue_block_m, mix_on_tail_aivs, block_m, split_norm_quant, full_m_blocks);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_mhc", code, {.optimize_level = "3"});
         return;
@@ -118,9 +121,12 @@ static void __instantiate() {{
         .new_residual = gm_ptr<uint16_t>{static_cast<uint64_t>(kNumRoutes * shape_h), reinterpret_cast<uintptr_t>(new_residual.data_ptr())},
         .eps = rmsnorm_eps, .scale = rmsnorm_scale,
         .y_bf16 = gm_ptr<uint16_t>{static_cast<uint64_t>(shape_h), y_bf16_addr},
+        .y_fp8 = gm_ptr<uint8_t>{static_cast<uint64_t>(shape_h), y_fp8.has_value() ? reinterpret_cast<uintptr_t>(y_fp8->data_ptr()) : 0},
         .y_fp4 = gm_ptr<uint8_t>{static_cast<uint64_t>(shape_h / 2), y_fp4.has_value() ? reinterpret_cast<uintptr_t>(y_fp4->data_ptr()) : 0},
+        .y_fp8_sf = gm_ptr<uint16_t>{static_cast<uint64_t>(shape_h / MX_SF_DIVISOR), y_fp8_sf.has_value() ? reinterpret_cast<uintptr_t>(y_fp8_sf->data_ptr()) : 0},
+        .y_fp8_sf_stride = y_fp8_sf.has_value() ? static_cast<uint32_t>(y_fp8_sf->stride(is_sf_row_major_fp8 ? 0 : 1)) : 0u,
         .y_sf = gm_ptr<uint16_t>{static_cast<uint64_t>(shape_h / MX_SF_DIVISOR), y_sf.has_value() ? reinterpret_cast<uintptr_t>(y_sf->data_ptr()) : 0},
-        .y_sf_stride = y_sf.has_value() ? static_cast<uint32_t>(y_sf->stride(is_sf_row_major ? 0 : 1)) : 0u};
+        .y_sf_stride = y_sf.has_value() ? static_cast<uint32_t>(y_sf->stride(is_sf_row_major_fp4 ? 0 : 1)) : 0u};
 
     launch_replicated(kernel, {.num_blocks = static_cast<int>(num_ai_cores)}, KernelArgs{
         .gm_residual = gm_ptr<uint16_t>{static_cast<uint64_t>(kNumRoutes * shape_h), reinterpret_cast<uintptr_t>(residual.data_ptr())},

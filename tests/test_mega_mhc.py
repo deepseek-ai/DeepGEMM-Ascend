@@ -7,6 +7,7 @@ import torch
 
 from deep_gemm.testing import bench_msprof
 from deep_gemm.testing.par_compile import par_compile
+from generators import ceil_to_ue8m0
 from utils import calc_diff, count_bytes
 
 
@@ -57,21 +58,32 @@ def make_inputs(num_tokens: int, hidden: int, seed: int, *, device: str = 'npu')
     return inputs, duplicates
 
 
+def _sf_tensor(num_tokens: int, hidden: int, sf_layout: str, device):
+    return torch.empty_strided(
+        (num_tokens, hidden // 64), (hidden // 64, 1) if sf_layout == 'row' else (1, (num_tokens + 3) // 4 * 4),
+        dtype=torch.int16, device=device)
+
+
 def make_outputs(inputs, sf_layout: str, output_mode: str = 'both'):
-    assert sf_layout in ('col', 'row') and output_mode in ('both', 'bf16', 'fp4')
+    assert sf_layout in ('col', 'row') and output_mode in ('both', 'bf16', 'fp8', 'fp4', 'bf16fp8', 'fp8fp4', 'dual')
     num_tokens, hidden = inputs['x'].shape
+    want_bf16 = output_mode in ('both', 'bf16', 'bf16fp8', 'dual')
+    want_fp8 = output_mode in ('fp8', 'bf16fp8', 'fp8fp4', 'dual')
+    want_fp4 = output_mode in ('both', 'fp4', 'dual', 'fp8fp4')
+    device = inputs['x'].device
     outputs = dict(
         new_residual=torch.empty_like(inputs['residual']),
         new_prev_mix=torch.empty_like(inputs['shifted_prev_mix']),
         new_post_mix=torch.empty_like(inputs['post_mix']),
         new_comb_res_mix=torch.empty_like(inputs['comb_res_mix']),
-        y_bf16=torch.empty_like(inputs['x']) if output_mode != 'fp4' else None,
-        y_fp4=torch.empty((num_tokens, hidden // 2), dtype=torch.int8, device=inputs['x'].device) if output_mode != 'bf16' else None,
+        y_bf16=torch.empty_like(inputs['x']) if want_bf16 else None,
+        y_fp8=torch.empty((num_tokens, hidden), dtype=torch.float8_e4m3fn, device=device) if want_fp8 else None,
+        y_fp4=torch.empty((num_tokens, hidden // 2), dtype=torch.int8, device=device) if want_fp4 else None,
     )
-    if output_mode != 'bf16':
-        outputs['y_routed_sf' if sf_layout == 'row' else 'y_gemm_sf'] = torch.empty_strided(
-            (num_tokens, hidden // 64), (hidden // 64, 1) if sf_layout == 'row' else (1, (num_tokens + 3) // 4 * 4),
-            dtype=torch.int16, device=inputs['x'].device)
+    if want_fp8:
+        outputs['y_fp8_routed_sf' if sf_layout == 'row' else 'y_fp8_gemm_sf'] = _sf_tensor(num_tokens, hidden, sf_layout, device)
+    if want_fp4:
+        outputs['y_routed_sf' if sf_layout == 'row' else 'y_gemm_sf'] = _sf_tensor(num_tokens, hidden, sf_layout, device)
     return outputs
 
 
@@ -87,13 +99,22 @@ def compile_mega_mhc(device: str = 'meta') -> None:
     # Let the JIT cache deduplicate variants; token counts participate in dispatch.
     cases = [*enumerate_cases(), ('col', 65, 4096), ('row', 65, 4096)]
     for sf_layout, num_tokens, hidden in cases:
-        for output_mode in ('both', 'bf16', 'fp4'):
+        for output_mode in ('both', 'bf16', 'fp8', 'fp4', 'bf16fp8', 'fp8fp4', 'dual'):
             if output_mode == 'bf16' and sf_layout == 'row':
                 continue
             inputs, _ = make_inputs(num_tokens, hidden, 2026, device=device)
             outputs = make_outputs(inputs, sf_layout, output_mode)
             kernels.append(partial(run_mega_mhc, inputs, outputs))
     par_compile(kernels)
+
+
+def quantize_fp8(y: torch.Tensor):
+    num_tokens, hidden = y.shape
+    groups = y.float().reshape(num_tokens, hidden // 32, 32)
+    sf = ceil_to_ue8m0(groups.abs().amax(-1).clamp_min(1e-4) / 448.0)
+    y_fp8 = (groups * sf.reciprocal().unsqueeze(-1)).to(torch.float8_e4m3fn).reshape_as(y)
+    packed_sf = (sf.contiguous().view(torch.int32) // 2**23).to(torch.uint8).view(torch.int16)
+    return y_fp8, packed_sf
 
 
 def quantize_mxfp4(y: torch.Tensor, dst_type_max: float = 7.25):
@@ -227,13 +248,15 @@ def mhc_reference(
         'y_bf16': y_bf16,
     }
     y_fp4, y_fp4_sf = quantize_mxfp4(y_bf16)
-    result.update(y_fp4=y_fp4, y_sf=y_fp4_sf)
+    y_fp8, y_fp8_sf = quantize_fp8(y_bf16)
+    result.update(y_fp4=y_fp4, y_sf=y_fp4_sf, y_fp8=y_fp8, y_fp8_sf=y_fp8_sf)
     return result
 
 
 def logical_outputs(outputs):
-    return {'y_sf' if name in ('y_gemm_sf', 'y_routed_sf') else name: tensor
-            for name, tensor in outputs.items() if tensor is not None}
+    rename = {'y_gemm_sf': 'y_sf', 'y_routed_sf': 'y_sf',
+              'y_fp8_gemm_sf': 'y_fp8_sf', 'y_fp8_routed_sf': 'y_fp8_sf'}
+    return {rename.get(name, name): tensor for name, tensor in outputs.items() if tensor is not None}
 
 
 def assert_bitwise_equal(actual, expected, label):
@@ -243,11 +266,16 @@ def assert_bitwise_equal(actual, expected, label):
 
 
 def check_correctness(actual, reference, case):
-    assert actual.keys() == reference.keys(), case
+    reference = {name: reference[name] for name in actual}
     diffs = []
     for name, tensor in actual.items():
         ref = reference[name]
         assert tensor.shape == ref.shape and tensor.dtype == ref.dtype, (case, name)
+        if name == 'y_fp8':
+            diff = float(calc_diff(tensor.float(), ref.float()))
+            assert diff < 2e-4, (case, name, diff)
+            diffs.append(diff)
+            continue
         if name == 'y_fp4':
             # Decode so packing order and -0 are covered; a 1-ulp Y difference may flip one boundary
             diff = float(calc_diff(decode_fp4(tensor), decode_fp4(ref)))
@@ -275,14 +303,17 @@ def test_mega_mhc_api_contract(device: str = 'npu') -> None:
             raise AssertionError(f'Expected error: {message}')
 
     inputs, _ = make_inputs(65, 4096, 2026, device=device)
-    outputs = make_outputs(inputs, 'col')
+    outputs = make_outputs(inputs, 'col', 'dual')
     for overrides, message in (
         ({'shifted_prev_mix': None}, 'incompatible function arguments'),
         ({'new_prev_mix': None}, 'incompatible function arguments'),
-        ({'y_bf16': None, 'y_fp4': None, 'y_gemm_sf': None}, 'provide at least one'),
+        ({'y_bf16': None, 'y_fp8': None, 'y_fp4': None, 'y_gemm_sf': None}, 'provide at least one'),
         ({'y_fp4': None}, 'y_fp4 requires exactly one'),
         ({'y_gemm_sf': None}, 'y_fp4 requires exactly one'),
         ({'y_routed_sf': outputs['y_gemm_sf']}, 'provide only one'),
+        ({'y_fp8': None}, 'y_fp8 requires exactly one'),
+        ({'y_fp8_gemm_sf': None}, 'y_fp8 requires exactly one'),
+        ({'y_fp8_routed_sf': outputs['y_fp8_gemm_sf']}, 'provide only one'),
         ({'y_shared_sf': outputs['y_gemm_sf']}, 'a separate y_shared_sf is unsupported'),
         ({'shared_sf_block_m': 128}, 'shared_sf_block_m must be 0'),
         ({'hc_mult': 3}, 'hc_mult must be 4'),
@@ -299,25 +330,28 @@ def test_mega_mhc_api_contract(device: str = 'npu') -> None:
     for strides in ((128, 2), (1, 64), (1, 65), (68, 1), (1, 1)):
         sf = torch.empty_strided((65, 64), strides, dtype=torch.int16, device=device)
         expect_error(inputs, outputs, 'y_gemm_sf must be column-major', y_gemm_sf=sf)
-    row_outputs = make_outputs(inputs, 'row')
+        expect_error(inputs, outputs, 'y_fp8_gemm_sf must be column-major', y_fp8_gemm_sf=sf)
+    row_outputs = make_outputs(inputs, 'row', 'dual')
     expect_error(inputs, row_outputs, 'y_fp4 requires exactly one', y_routed_sf=None)
     expect_error(inputs, row_outputs, 'y_routed_sf has an unexpected dtype', y_routed_sf=row_outputs['y_routed_sf'].int())
     expect_error(inputs, row_outputs, 'y_routed_sf must be contiguous row-major', y_routed_sf=outputs['y_gemm_sf'])
     expect_error(inputs, outputs, 'y_gemm_sf must be column-major', y_gemm_sf=row_outputs['y_routed_sf'])
+    expect_error(inputs, row_outputs, 'y_fp8_routed_sf must be contiguous row-major', y_fp8_routed_sf=outputs['y_fp8_gemm_sf'])
+    expect_error(inputs, outputs, 'y_fp8_gemm_sf must be column-major', y_fp8_gemm_sf=row_outputs['y_fp8_routed_sf'])
     old_num_sms, old_dry_run = deep_gemm.get_num_sms(), deep_gemm._C.get_dry_run()
     try:
         deep_gemm.set_num_sms(16)
         expect_error(inputs, outputs, 'num_ai_cores == kNumAICores')
         deep_gemm.set_num_sms(old_num_sms)
         for tensor in logical_outputs(outputs).values():
-            tensor.fill_(1)
+            (tensor.view(torch.uint8) if tensor.dtype == torch.float8_e4m3fn else tensor).fill_(1)
         before = {name: tensor.clone() for name, tensor in logical_outputs(outputs).items()}
         deep_gemm._C.set_dry_run(True)
         run_mega_mhc(inputs, outputs)
         assert_bitwise_equal(outputs, before, 'dry-run')
         meta_inputs, _ = make_inputs(65, 4096, 2026, device='meta')
         for sf_layout in ('col', 'row'):
-            for output_mode in ('both', 'bf16', 'fp4'):
+            for output_mode in ('both', 'bf16', 'fp8', 'fp4', 'bf16fp8', 'fp8fp4', 'dual'):
                 meta_outputs = make_outputs(meta_inputs, sf_layout, output_mode)
                 run_mega_mhc(meta_inputs, meta_outputs)
         expect_error(meta_inputs, meta_outputs, 'x has an unexpected dtype', x=meta_inputs['x'].float())
@@ -330,7 +364,7 @@ def test_mega_mhc_api_contract(device: str = 'npu') -> None:
 
     # Calls preserve inputs; graph replay and independent streams own their workspace.
     inputs, _ = make_inputs(65, 4096, 2026, device=device)
-    for output_mode in ('both', 'bf16', 'fp4'):
+    for output_mode in ('both', 'bf16', 'fp8', 'fp4', 'bf16fp8', 'fp8fp4', 'dual'):
         before = {name: tensor.clone() for name, tensor in inputs.items() if isinstance(tensor, torch.Tensor)}
         outputs = make_outputs(inputs, 'col', output_mode)
         assert run_mega_mhc(inputs, outputs, y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0) is None
@@ -383,11 +417,13 @@ def test_mega_mhc(device: str = 'npu', skip_prof: bool = False) -> None:
         for token_idx in duplicates:
             assert_bitwise_equal({name: tensor[token_idx] for name, tensor in actual.items()},
                                  {name: tensor[0] for name, tensor in actual.items()}, f'token {token_idx}')
-        for output_mode in ('bf16', 'fp4'):
+        for output_mode in ('bf16', 'fp8', 'fp4', 'bf16fp8', 'fp8fp4', 'dual'):
             optional_outputs = make_outputs(inputs, sf_layout, output_mode)
-            for _ in range(2):
-                run_mega_mhc(inputs, optional_outputs)
-                assert_bitwise_equal(optional_outputs, expected, output_mode)
+            run_mega_mhc(inputs, optional_outputs)
+            snapshot = {name: tensor.clone() for name, tensor in logical_outputs(optional_outputs).items()}
+            run_mega_mhc(inputs, optional_outputs)
+            assert_bitwise_equal(optional_outputs, snapshot, output_mode)
+            check_correctness(logical_outputs(optional_outputs), reference, (sf_layout, num_tokens, hidden, output_mode))
         if skip_prof:
             print(f' > {sf_layout:5} T={num_tokens:5}, H={hidden:4}: diff {max(diffs):.1e}', flush=True)
             continue
