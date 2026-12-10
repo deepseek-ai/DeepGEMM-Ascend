@@ -340,8 +340,9 @@ def test_mega_mhc_api_contract(device: str = 'npu') -> None:
     expect_error(inputs, outputs, 'y_fp8_gemm_sf must be column-major', y_fp8_gemm_sf=row_outputs['y_fp8_routed_sf'])
     old_num_sms, old_dry_run = deep_gemm.get_num_sms(), deep_gemm._C.get_dry_run()
     try:
-        deep_gemm.set_num_sms(16)
-        expect_error(inputs, outputs, 'num_ai_cores == kNumAICores')
+        # Odd core counts cannot keep the workspace M stride aligned
+        deep_gemm.set_num_sms(15)
+        expect_error(inputs, outputs, 'even AI core count')
         deep_gemm.set_num_sms(old_num_sms)
         for tensor in logical_outputs(outputs).values():
             (tensor.view(torch.uint8) if tensor.dtype == torch.float8_e4m3fn else tensor).fill_(1)
@@ -446,6 +447,22 @@ def test_mega_mhc(device: str = 'npu', skip_prof: bool = False) -> None:
               f'AIC[mte2={prof.aic_mte2 * 100:4.1f}%, mad={prof.aic_mad * 100:4.1f}%] | '
               f'AIV[mte2={prof.aiv_mte2 * 100:4.1f}%, vec={prof.aiv_vec * 100:4.1f}%] | '
               f'diff {max(diffs):.1e}', flush=True)
+    # The kernel is specialized for the AI core count; reduced grids must match the reference
+    import deep_gemm
+    device_num_sms = deep_gemm.get_num_sms()
+    try:
+        for num_sms in (16, 28, 32):
+            if num_sms >= device_num_sms:
+                continue
+            deep_gemm.set_num_sms(num_sms)
+            inputs, _ = make_inputs(4097, 5120, 2026, device=device)
+            outputs = make_outputs(inputs, 'col')
+            reference = mhc_reference(**inputs)
+            run_mega_mhc(inputs, outputs)
+            diffs = check_correctness(logical_outputs(outputs), reference, ('cores', num_sms))
+            print(f' > cores={num_sms:2}: diff {max(diffs):.1e}', flush=True)
+    finally:
+        deep_gemm.set_num_sms(device_num_sms)
     print()
 
 

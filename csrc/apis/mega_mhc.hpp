@@ -74,7 +74,8 @@ namespace py = pybind11;
  * All other tensors must be contiguous. All tensors must share one NPU device,
  * or all be meta tensors in dry-run, which compiles without loading or launching.
  * H must be a positive multiple of 1024 and fit the kernel UB layout; T must fit in int32.
- * Nonempty execution requires 32 AI cores; T == 0 returns after validation.
+ * Nonempty execution requires an even number of AI cores; the kernel is
+ * JIT-specialized for the device's AI core count. T == 0 returns after validation.
  */
 static void mega_mhc(const torch::Tensor& x,
                      const torch::Tensor& residual,
