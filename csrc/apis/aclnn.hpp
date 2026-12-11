@@ -261,6 +261,25 @@ inline constexpr auto aclnn_bf16_gemm_nn = aclnn_bf16_gemm<false, true>;
 inline constexpr auto aclnn_bf16_gemm_tn = aclnn_bf16_gemm<true, true>;
 inline constexpr auto aclnn_bf16_gemm_tt = aclnn_bf16_gemm<true, false>;
 
+// CANN 9.3.0 weekly inserted `int8_t cubeMathType` before `workspaceSize`.
+// Dispatch at compile time so both beta.1 (8-arg) and weekly (9-arg) headers build.
+template <typename Fn>
+static auto get_syrk_workspace_size(
+    Fn fn, const AclTensor& t_a, const AclTensor& t_d, const AclScalar<float>& zero,
+    uint64_t* ws_size, aclOpExecutor** executor
+) {
+    if constexpr (requires {
+        fn(t_a, t_d, nullptr, zero, false, "full", static_cast<int8_t>(0), ws_size, executor);
+    }) {
+        return fn(
+            t_a, t_d, nullptr, zero, false, "full",
+            static_cast<int8_t>(0) /* KEEP_DTYPE */, ws_size, executor
+        );
+    } else {
+        return fn(t_a, t_d, nullptr, zero, false, "full", ws_size, executor);
+    }
+}
+
 // D = A @ A.mT for BF16 A and D, with either 2D or batched 3D tensors.
 static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
     DJ_HOST_ASSERT(a.dim() == 2 or a.dim() == 3);
@@ -287,8 +306,8 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
 
     uint64_t ws_size = 0;
     aclOpExecutor* executor = nullptr;
-    DJ_ACL_CHECK(aclnnGemmSyrkGetWorkspaceSize(
-        t_a, t_d, nullptr, zero, false, "full", &ws_size, &executor
+    DJ_ACL_CHECK(get_syrk_workspace_size(
+        &aclnnGemmSyrkGetWorkspaceSize, t_a, t_d, zero, &ws_size, &executor
     ));
 
     void* ws_ptr = nullptr;
