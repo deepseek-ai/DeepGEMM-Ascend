@@ -171,6 +171,7 @@ __global__ __mix__(1, kDirectStore ? 0 : 2) void bf16_gemm_impl(
             last_m_idx = m_idx;
             last_n_idx = n_idx;
         }
+        if constexpr (!kDirectStore) epilogue.aic_finalize();
     } else {
         if constexpr (kDirectStore) return;
         if constexpr (is_k_grouped && !kWithAccumulation)
