@@ -265,6 +265,7 @@ __global__ __mix__(1, kDirectStore ? 0 : 2) void fp8_gemm_impl(
             last_sfa = sfa.addr;
             last_sfb = sfb.addr;
         }
+        if constexpr (!kDirectStore) epilogue.aic_finalize();
     } else {
         if constexpr (kDirectStore) return;
         if constexpr (is_k_grouped && !kWithAccumulation)

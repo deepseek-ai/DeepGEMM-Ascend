@@ -359,6 +359,7 @@ __global__ __mix__(1, 2) void fp8_dequant_gemm_impl(
             last_sfa = sfa.addr;
             last_sfb = sfb.addr;
         }
+        if constexpr (!kDirectStore) epilogue.aic_finalize();
     } else {
         if (kDualAIVDequant || asc_get_sub_block_id() == kDequantAIVId) {
             const uint32_t dequant_aiv_idx = kDualAIVDequant ? asc_get_sub_block_id() : kDequantAIVId;

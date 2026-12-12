@@ -61,6 +61,11 @@ struct Epilogue {
         }
     }
 
+    __aicore__ void aic_finalize() const {
+        for (uint8_t aiv_id = static_cast<uint8_t>(2 - kNumAIVs); aiv_id < 2; ++aiv_id)
+            wait_intra_blocks<PIPE_FIX, kNumStagesPerAIV>(aiv_id);
+    }
+
     static __simd_vf__ inline void zero_row(__ubuf__ uint32_t* output) {
         constexpr uint32_t kNumValuesPerVector = asc_get_vf_len() / sizeof(uint32_t);
         uint32_t num_values = MAD_N * sizeof(cd_dtype_t) / sizeof(uint32_t);
