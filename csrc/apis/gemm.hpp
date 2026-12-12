@@ -7,12 +7,14 @@
 #include <torch/torch.h>
 #include <torch/python.h>
 
+#include <deep_jit/utils/env.hpp>
 #include <deep_jit/utils/exception.hpp>
 
 #include "layout.hpp"
 #include "../jit_kernels/bf16_gemm.hpp"
 #include "../jit_kernels/fp8_dequant_gemm.hpp"
 #include "../jit_kernels/fp8_gemm.hpp"
+#include "../utils/grouped_layout.hpp"
 #include "../utils/layout.hpp"
 
 namespace deep_gemm::gemm_api {
@@ -98,8 +100,16 @@ static std::optional<GemmDesc> get_gemm_desc(
 
     check_major_type_cd(d);
     if (grouped_layout.has_value()) {
+        DJ_HOST_ASSERT(g > 0, "grouped_layout must contain at least one group");
         DJ_HOST_ASSERT(grouped_layout->is_contiguous());
         DJ_HOST_ASSERT(grouped_layout->scalar_type() == torch::kInt);
+        // Opt in to the device synchronization before any scaling-factor transform or GEMM.
+        if (!grouped_layout->is_meta() && deep_jit::get_env<bool>("DG_VALIDATE_GROUPED_LAYOUT")) {
+            const auto host = grouped_layout->cpu();
+            const auto capacity = gemm_type == GemmType::MGroupedContiguousWithPsumLayout ? m : k;
+            grouped::validate_layout({host.data_ptr<int32_t>(), static_cast<size_t>(g)}, capacity,
+                                     Runtime::get_mk_alignment_for_contiguous_layout());
+        }
     }
 
     // Meta and empty tensors have no data address; use storage identity for them.
@@ -274,14 +284,16 @@ inline constexpr auto fp8_fp4_gemm_tt = fp8_fp4_gemm<true, false>;
 //         * **NOTE**: when sfB is fp32, only 8-bit exponential is used, 23-bit mantissa must be 0, otherwise the kernel
 //         will panic
 //     d: shape [M, N], bf16 or fp32.
-//     grouped_layout: [G], int32. Per-group row counts describing the contiguous partition of A.
+//     grouped_layout: [G], int32. Exclusive M ends, not lengths. Start at 0, then round the previous end
+//         up to get_mk_alignment_for_contiguous_layout(). Reserve the final padding too.
+//         At alignment 256, lengths [33, 53] give ends [33, 309] and capacity 512.
 //     recipe: optional combined quantization granularity (gran_m, gran_n, gran_k);
 //         mutually exclusive with recipe_a / recipe_b.
 //     recipe_a: optional per-operand granularity (gran_mn, gran_k) for A.
 //     recipe_b: optional per-operand granularity (gran_mn, gran_k) for B.
 //     compiled_dims: which dimensions are baked in as compile-time constants.
 //     disable_ue8m0_cast: when true, forbid casting float32 scale factors into ue8m0.
-//     use_psum_layout: must be true; selects the partial-sum output layout path.
+//     use_psum_layout: must be true; selects the aligned group-end layout.
 //     ensure_zero_padding: retained for compatibility; output padding is always zero.
 //     expected_m_for_psum_layout: optional expected per-group M used to size the layout.
 template <bool kTransA, bool kTransB>
@@ -323,7 +335,7 @@ inline constexpr auto m_grouped_fp8_fp4_gemm_nn_contiguous = m_grouped_fp8_fp4_g
 
 // K-grouped contiguous low-precision GEMM producing D of shape [G, M, N].
 //
-// Contraction along K is split into G groups whose sizes are given by `ks_cpu`;
+// Contraction along K is split into G groups defined by `grouped_layout`;
 // operands are passed in the `tn` (transposed) layout. Supports **fp8xfp8**, **fp4xfp4**
 // and **fp8xfp4** operand dtype combinations (**fp4xfp8** is no longer supported;
 // the concrete kernel is dispatched from the operand dtypes).
@@ -340,12 +352,14 @@ inline constexpr auto m_grouped_fp8_fp4_gemm_nn_contiguous = m_grouped_fp8_fp4_g
 //         * **NOTE**: when sfB is fp32, only 8-bit exponential is used, 23-bit mantissa must be 0, otherwise the kernel
 //         will panic
 //     d: shape [G, M, N], bf16 or fp32, or FP8 with FP8Quantization(sfd) or FP8StochasticRounding(sfd).
-//     ks_cpu: optional [G], int (on CPU). Per-group K sizes.
-//     grouped_layout: [G], int32. Per-group layout describing the contiguous K partition.
+//     ks_cpu: optional [G], int (on CPU). Per-group K tuning hints, possibly padded.
+//     grouped_layout: [G], int32. Exclusive K ends, not lengths. Start at 0, then round the previous end
+//         up to get_mk_alignment_for_contiguous_layout(). Reserve the final padding too.
+//         At alignment 256, lengths [33, 53] give ends [33, 309] and capacity 512.
 //     c: optional [G, M, N] tensor with the same dtype as D; computes D = A @ B + C.
 //     recipe: combined quantization granularity (gran_m, gran_n, gran_k).
 //     compiled_dims: which dimensions are baked in as compile-time constants.
-//     use_psum_layout: must be true; selects the partial-sum output layout path.
+//     use_psum_layout: must be true; selects the aligned group-end layout.
 static void k_grouped_fp8_gemm_tn_contiguous(
     const std::pair<torch::Tensor, torch::Tensor>& a_,
     const std::pair<torch::Tensor, torch::Tensor>& b_,
@@ -367,6 +381,7 @@ static void k_grouped_fp8_gemm_tn_contiguous(
     DJ_HOST_ASSERT(a.scalar_type() == torch::kFloat8_e4m3fn or a.scalar_type() == kPackedFP4);
     DJ_HOST_ASSERT(b.scalar_type() == torch::kFloat8_e4m3fn or b.scalar_type() == kPackedFP4);
     DJ_HOST_ASSERT(use_psum_layout == true);
+    DJ_HOST_ASSERT(g > 0, "grouped_layout must contain at least one group");
     auto expected_k = expected_k_from_ks(ks_cpu, k / g);
     auto maybe_desc = get_gemm_desc(
         GemmType::KGroupedContiguousWithPsumLayout,
@@ -458,9 +473,11 @@ inline constexpr auto bf16_gemm_tt = bf16_gemm<true, false>;
 //     a: [M, K] (nt/nn), bf16
 //     b: [G, N, K] (nt) or [G, K, N] (nn), bf16
 //     d: [M, N], bf16 or fp32.
-//     grouped_layout: [G], int32. Per-group row counts describing the contiguous partition of A.
+//     grouped_layout: [G], int32. Exclusive M ends, not lengths. Start at 0, then round the previous end
+//         up to get_mk_alignment_for_contiguous_layout(). Reserve the final padding too.
+//         At alignment 256, lengths [33, 53] give ends [33, 309] and capacity 512.
 //     compiled_dims: which dimensions are baked in as compile-time constants.
-//     use_psum_layout: must be true; selects the partial-sum output layout path.
+//     use_psum_layout: must be true; selects the aligned group-end layout.
 //     ensure_zero_padding: retained for compatibility; output padding is always zero.
 //     expected_m_for_psum_layout: optional expected per-group M used to size the layout.
 template <bool kTransB>
@@ -496,18 +513,20 @@ inline constexpr auto m_grouped_bf16_gemm_nn_contiguous = m_grouped_bf16_gemm_co
 
 // K-grouped contiguous bfloat16 GEMM producing D of shape [G, M, N].
 //
-// Contraction along K is split into G groups whose sizes are given by `ks_cpu` and grouped_layout;
+// Contraction along K is split into G groups defined by `grouped_layout`;
 // operands are passed in the `tn` (transposed) layout.
 //
 // Args:
 //     a: [K, M] (tn), bf16
 //     b: [K, N] (tn), bf16
 //     d: [G, M, N], bf16 or fp32.
-//     ks_cpu: optional [G], int (on CPU). Per-group K sizes.
-//     grouped_layout: [G], int32. Per-group layout describing the contiguous K partition.
+//     ks_cpu: optional [G], int (on CPU). Per-group K tuning hints, possibly padded.
+//     grouped_layout: [G], int32. Exclusive K ends, not lengths. Start at 0, then round the previous end
+//         up to get_mk_alignment_for_contiguous_layout(). Reserve the final padding too.
+//         At alignment 256, lengths [33, 53] give ends [33, 309] and capacity 512.
 //     c: optional [G, M, N] tensor with the same dtype as D; computes D = A @ B + C.
 //     compiled_dims: which dimensions are baked in as compile-time constants.
-//     use_psum_layout: must be true; selects the partial-sum output layout path.
+//     use_psum_layout: must be true; selects the aligned group-end layout.
 static void k_grouped_bf16_gemm_tn_contiguous(
     const torch::Tensor& a_,
     const torch::Tensor& b_,
@@ -530,6 +549,7 @@ static void k_grouped_bf16_gemm_tn_contiguous(
     DJ_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 or d.scalar_type() == torch::kFloat);
     DJ_HOST_ASSERT(use_psum_layout == true);
 
+    DJ_HOST_ASSERT(g > 0, "grouped_layout must contain at least one group");
     auto expected_k = expected_k_from_ks(ks_cpu, k / g);
     auto maybe_desc = get_gemm_desc(
         GemmType::KGroupedContiguousWithPsumLayout,
@@ -546,6 +566,10 @@ static void k_grouped_bf16_gemm_tn_contiguous(
 }
 
 static void register_apis(pybind11::module_& m) {
+
+    m.def("make_grouped_layout", [](const std::vector<int64_t>& lengths) {
+        return grouped::make_layout(lengths, Runtime::get_mk_alignment_for_contiguous_layout());
+    }, py::arg("lengths"), "Return (padded capacity, exclusive int32 ends) for actual M or K lengths.");
 
     m.def("fp8_fp4_gemm_nt", fp8_fp4_gemm_nt,
           py::arg("a"), py::arg("b"), py::arg("d"),

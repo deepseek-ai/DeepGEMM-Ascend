@@ -65,6 +65,22 @@ The `bf16_gemm_nn` and `fp8_fp4_gemm_nn` interfaces take `A[M, K]` and `B[K, N]`
 deep_gemm.bf16_gemm_nn(a, b, c=bias, d=d)
 ```
 
+#### Contiguous grouped GEMM
+
+For both BF16 and low precision, pass actual M or K lengths to the helper.
+It returns the padded physical dimension and exclusive ends for the device tensor.
+
+```python
+capacity, ends = deep_gemm.make_grouped_layout([33, 53])
+grouped_layout = torch.tensor(ends, dtype=torch.int32, device="npu")
+```
+
+At alignment 256 the valid slices are `[0, 33)` and `[256, 309)`, so
+`ends == [33, 309]` and `capacity == 512`. Allocate the grouped dimension
+including the final padding. Each start after the first is the previous end
+rounded up to the configured alignment. An end equal to its start denotes
+an empty group. K tuning hints (`ks_cpu`) may include padding.
+
 ### Utilities
 
 The library provides some utility functions besides the above kernels:
@@ -87,6 +103,7 @@ Ascend home path is given by `ASCEND_HOME_PATH` or `ASCEND_TOOLKIT_HOME`.
 Each `DG_JIT_*` variable falls back to the corresponding global `DJ_JIT_*` variable when unset, and is snapshotted when the JIT runtime is first created.
 
 - General
+    - `DG_VALIDATE_GROUPED_LAYOUT=1` checks contiguous grouped GEMM ends against aligned starts and padded capacity before launch. This synchronizes device data to the host and defaults to off. Meta tensors have no values to check.
     - `DG_JIT_DEBUG`: `0` or `1`, enable JIT debugging features, including compiler commands, load-time reporting, and the selected config per shape; `0` by default
     - `DG_PRINT_CONFIGS`: `0` or `1`, print the selected config for each shape, `0` by default
 - JIT cache
