@@ -43,6 +43,7 @@ from ._C import (
 
 # DeepGEMM Kernels
 from ._C import (
+    make_grouped_layout,
     # FP8 FP4 GEMMs
     fp8_fp4_gemm_nt, fp8_fp4_gemm_nn,
     fp8_fp4_gemm_tn, fp8_fp4_gemm_tt,

@@ -17,7 +17,7 @@ namespace deep_gemm {
 //   GemmType::MGroupedContiguousWithPsumLayout — MoE m-grouped, "contiguous" layout. A
 //     [M, K] / D [M, N] are one flat buffer with each group's rows concatenated; group g's
 //     valid rows occupy [align(psum[g-1], BLOCK_M), psum[g]) in the global M space (group 0
-//     starts at 0), where psum = grouped_layout is the prefix-sum-of-actual-rows array of
+//     starts at 0), where psum = grouped_layout is the array of exclusive ends of
 //     length num_groups. B/SFB are per-group ([G, ...]); the group index is exposed via
 //     get_group_idx() for their GM offset. FRAC_MN row groups
 //     are balanced across the same number of valid m-blocks. The last valid M block
@@ -25,7 +25,7 @@ namespace deep_gemm {
 //
 //   GemmType::KGroupedContiguousWithPsumLayout — MoE k-grouped. A [total_k, M] / B
 //     [total_k, N] are single flat buffers with each group's K-elements concatenated
-//     (each group's K aligned to BLOCK_K); D [G, M, N] is per-group. grouped_layout[i] =
+//     (each group starts at the previous end rounded up to kAlignment); D [G, M, N] is per-group. grouped_layout[i] =
 //     cumulative end K of group i (psum convention). All groups share the same M×N block
 //     grid but differ in K-loop length (current_shape_k). A/B K-indexing uses
 //     get_k_idx_base() as offset; D uses get_group_idx() * shape_m * shape_n; SF uses
@@ -143,7 +143,7 @@ struct Scheduler {
             update_m_group();
         } else if constexpr (kGemmType == GemmType::KGroupedContiguousWithPsumLayout) {
             // Group 0 starts at K 0; its valid end is psum[0].
-            current_psum_k = static_cast<uint32_t>(grouped_layout[0]);
+            current_psum_k = group_end(last_psum_k);
             current_shape_k = current_psum_k;
         }
     }
@@ -221,7 +221,7 @@ struct Scheduler {
                 if (++current_group_idx == num_groups)
                     return false;
                 last_psum_k = aligned(current_psum_k, kAlignment);
-                current_psum_k = static_cast<uint32_t>(grouped_layout[current_group_idx]);
+                current_psum_k = group_end(last_psum_k);
                 current_sf_k_cumsum = last_psum_k / MX_SF_DIVISOR;
                 if (current_shape_k > 0) // if shape_k == 0, there are no blocks to consume, so don't increment the cumsum
                     current_k_block_cumsum += num_blocks;
@@ -248,9 +248,16 @@ struct Scheduler {
     }
 
 private:
+    // Invalid ends must not wrap unsigned extents or move the next group backwards.
+    // Treat them as empty here. Use DG_VALIDATE_GROUPED_LAYOUT for diagnostics.
+    __aicore__ uint32_t group_end(uint32_t start) const {
+        const int32_t end = grouped_layout[current_group_idx];
+        return end >= 0 && static_cast<uint32_t>(end) >= start ? static_cast<uint32_t>(end) : start;
+    }
+
     __aicore__ void update_m_group() {
         last_psum_m = aligned(current_psum_m, kAlignment);
-        current_psum_m = static_cast<uint32_t>(grouped_layout[current_group_idx]);
+        current_psum_m = group_end(last_psum_m);
         if (current_group_idx != 0)
             current_m_block_cumsum += num_m_blocks;
         const uint32_t num_tokens = current_psum_m - last_psum_m;
