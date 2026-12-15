@@ -72,7 +72,7 @@ __aicore__ inline void swizzled_block(uint32_t block_idx, uint32_t num_m_blocks,
         const uint32_t local = within - group * 32;
         const uint32_t m_local = local & (group_m - 1);
         uint32_t n_local = local / group_m;
-        if (xor_n) n_local ^= m_local;
+        if (xor_n) n_local ^= m_local & (group_n - 1);
         const uint32_t n_group = snake && (superrow & 1) ? n_groups - 1 - group : group;
         m_block_idx = superrow * group_m + m_local;
         n_block_idx = n_group * group_n + n_local;
