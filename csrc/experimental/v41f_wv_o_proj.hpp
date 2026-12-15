@@ -50,21 +50,14 @@ using namespace deep_gemm::experimental;
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&v41f_wv_o_proj_kernel<{}, {}>);
 }}
-)", block_m, m <= block_m) : m <= 256 ? std::format(R"(
+)", block_m, m <= block_m) : std::format(R"(
 #include <deep_gemm/experimental/v41f_wv_o_proj_28core.hpp>
 
 using namespace deep_gemm::experimental;
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&v41f_wv_o_proj_kernel_28core<{}>);
+    auto p = reinterpret_cast<void*>(&v41f_wv_o_proj_28core_kernel<{}, {}>);
 }}
-)", block_m) : std::format(R"(
-#include <deep_gemm/experimental/v41f_wv_o_proj_flexible.hpp>
-
-using namespace deep_gemm::experimental;
-static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&v41f_wv_o_proj_kernel_flexible<{}>);
-}}
-)", cores);
+)", block_m, m <= block_m);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("v41f_wv_o_proj", code);
         return;

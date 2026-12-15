@@ -5,7 +5,7 @@
 #ifdef DG_DEVICE_CODE
 namespace deep_gemm::experimental {
 
-// High-performance 28-core fused Wv + O projection for single-M-tile (1 <= M <= 256).
+// High-performance 28-core fused Wv + O projection for one tile of up to BLOCK_M rows.
 // - Eliminates dual 2-wave stalls (32 tiles on 28 cores) and the second kernel launch.
 // - Wv (8 groups x 1024 cols = 64 half-tiles of 128 cols):
 //     * Pass 0 (all 28 cores): cores 0..27 compute groups 0..6 (28 x 256 cols = K-blocks 0..27).
@@ -16,8 +16,8 @@ namespace deep_gemm::experimental {
 // - Staggered 2-barrier sync:
 //     * Barrier 0 after Pass 0 lets cores 0..19 immediately compute O steps 0..27 (K-blocks 0..27)
 //       while cores 20..27 finish Pass 1 (128 cols) and release Barrier 1 before step 28 (K-blocks 28..31).
-template <uint32_t BLOCK_M>
-__aicore__ __forceinline__ void v41f_wv_o_proj_28core_body(const WvOProjArgs& args) {
+template <uint32_t BLOCK_M, bool kSingleTile>
+__aicore__ __forceinline__ void v41f_wv_o_proj_28core_body(const WvOProjArgs& args, bool first_tile) {
     static_assert(BLOCK_M > 0 and BLOCK_M <= 256 and BLOCK_M % FRAC_MN == 0);
     const auto& [x, x_sf, wv, wv_sf, o, mid, mid_sf, shape_m, x_sf_stride, o_sf, y] = args;
 
@@ -33,7 +33,9 @@ __aicore__ __forceinline__ void v41f_wv_o_proj_28core_body(const WvOProjArgs& ar
     constexpr uint32_t kWvShapeSFK = kWvInputDim / MX_SF_DIVISOR, kOShapeSFK = kMidDim / MX_SF_DIVISOR;
     constexpr uint32_t kNumL1StagesWv = 3, kNumL1StagesO = 4;
     constexpr auto kL2CtrlA = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
-    constexpr auto kL2CtrlB = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+    // Reuse both projection matrices across M tiles.
+    constexpr auto kL2CtrlB = kSingleTile ? asc_load_l2_cache_mode::NOTALLOC_KEEP
+                                        : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlStore = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
 
     const uint32_t core_idx = block_idx;
@@ -82,6 +84,9 @@ __aicore__ __forceinline__ void v41f_wv_o_proj_28core_body(const WvOProjArgs& ar
     // UB partition: disjoint Wv/epilogue [0, kORegionBase) and O-weight staging above kORegionBase
     constexpr uint32_t kHalfNWv = BLOCK_N_WV / 2, kMaxHalfNO = MAX_BLOCK_N_O / 2;
     constexpr uint32_t kEpiM = aligned(BLOCK_M / 2, FRAC_MN);
+    // Use the same aligned split for both AIVs and FIX. The second AIV
+    // must still participate in synchronization when it owns no rows.
+    const uint32_t split_m = aligned(ceil_div(actual_m, 2u), FRAC_MN);
     constexpr uint32_t kNumEpiStages = 2, kNumWvStagesUB = 1;
     constexpr uint32_t kNumORawStages = 2, kNumONZStages = 3;
     constexpr ub_ptr<bfloat16_t> ub_epi_bf16(kEpiM, MAD_N_WV, 0);
@@ -119,6 +124,16 @@ __aicore__ __forceinline__ void v41f_wv_o_proj_28core_body(const WvOProjArgs& ar
         set_intra_blocks<PIPE_MTE1, 1, kWvL1BSlotBase>(1);
 
         const l1_ptr<int16_t> l1_sfb_o_cur(actual_o_n, kOShapeSFK, 0);
+        const auto start_o_prefetch = [&]() __aicore__ {
+            // AIVs stream O weights on every tile. Only the O weight scales
+            // persist in the reserved L1 prefix for the entire invocation.
+            set_intra_block(PIPE_MTE2, 0, kOPrefetchStartSlot);
+            set_intra_block(PIPE_MTE2, 1, kOPrefetchStartSlot);
+            if (first_tile) {
+                copy_gm_to_l1_mx(l1_sfb_o_cur, gm_sfb_o.index(o_n_idx, 0), actual_o_n, kOShapeSFK, kL2CtrlB);
+                notify<PIPE_MTE2, PIPE_MTE1>(kOSFBFull);
+            }
+        };
 
         // Wv Pass 0: all 28 cores compute 256 cols (groups 0..6)
         {
@@ -147,10 +162,7 @@ __aicore__ __forceinline__ void v41f_wv_o_proj_28core_body(const WvOProjArgs& ar
                     notify<PIPE_MTE2, PIPE_MTE1>(kWvSFFull, wv_sf_stage_idx);
                 }
                 if (not has_pass1 and k_block_idx == kNumWvKBlocks - 1) {
-                    set_intra_block(PIPE_MTE2, 0, kOPrefetchStartSlot);
-                    set_intra_block(PIPE_MTE2, 1, kOPrefetchStartSlot);
-                    copy_gm_to_l1_mx(l1_sfb_o_cur, gm_sfb_o.index(o_n_idx, 0), actual_o_n, kOShapeSFK, kL2CtrlB);
-                    notify<PIPE_MTE2, PIPE_MTE1>(kOSFBFull);
+                    start_o_prefetch();
                 }
 
                 wait<PIPE_MTE2, PIPE_MTE1>(kWvL1Full, l1_stage_idx);
@@ -186,10 +198,10 @@ __aicore__ __forceinline__ void v41f_wv_o_proj_28core_body(const WvOProjArgs& ar
                     }
 
                     if (k_block_idx == kNumWvKBlocks - 1) {
-                        copy_l0c_to_ub(ub_epi_bf16[cd_stage_idx], l0c_tile, min(actual_m, kEpiM), MAD_N_WV, asc_dual_dst_mode::DUAL_DST_DISABLE, 0);
+                        copy_l0c_to_ub(ub_epi_bf16[cd_stage_idx], l0c_tile, min(actual_m, split_m), MAD_N_WV, asc_dual_dst_mode::DUAL_DST_DISABLE, 0);
                         set_intra_block(PIPE_FIX, 0, kWvEpilogueSlot + cd_stage_idx);
-                        if (actual_m > kEpiM)
-                            copy_l0c_to_ub(ub_epi_bf16[cd_stage_idx], l0c_tile.offset_nz_m(kEpiM), actual_m - kEpiM, MAD_N_WV, asc_dual_dst_mode::DUAL_DST_DISABLE, 1);
+                        if (actual_m > split_m)
+                            copy_l0c_to_ub(ub_epi_bf16[cd_stage_idx], l0c_tile.offset_nz_m(split_m), actual_m - split_m, MAD_N_WV, asc_dual_dst_mode::DUAL_DST_DISABLE, 1);
                         set_intra_block(PIPE_FIX, 1, kWvEpilogueSlot + cd_stage_idx);
                     }
                 }
@@ -242,10 +254,7 @@ __aicore__ __forceinline__ void v41f_wv_o_proj_28core_body(const WvOProjArgs& ar
                     notify<PIPE_MTE2, PIPE_MTE1>(kWvSFFull, wv_sf_stage_idx);
                 }
                 if (k_block_idx == kNumWvKBlocks - 1) {
-                    set_intra_block(PIPE_MTE2, 0, kOPrefetchStartSlot);
-                    set_intra_block(PIPE_MTE2, 1, kOPrefetchStartSlot);
-                    copy_gm_to_l1_mx(l1_sfb_o_cur, gm_sfb_o.index(o_n_idx, 0), actual_o_n, kOShapeSFK, kL2CtrlB);
-                    notify<PIPE_MTE2, PIPE_MTE1>(kOSFBFull);
+                    start_o_prefetch();
                 }
 
                 wait<PIPE_MTE2, PIPE_MTE1>(kWvL1Full, l1_stage_idx);
@@ -275,10 +284,10 @@ __aicore__ __forceinline__ void v41f_wv_o_proj_28core_body(const WvOProjArgs& ar
                 }
 
                 if (k_block_idx == kNumWvKBlocks - 1) {
-                    copy_l0c_to_ub(ub_epi_bf16[0], l0c_tile, min(actual_m, kEpiM), MAD_N_WV, asc_dual_dst_mode::DUAL_DST_DISABLE, 0);
+                    copy_l0c_to_ub(ub_epi_bf16[0], l0c_tile, min(actual_m, split_m), MAD_N_WV, asc_dual_dst_mode::DUAL_DST_DISABLE, 0);
                     set_intra_block(PIPE_FIX, 0, kWvEpilogueSlot);
-                    if (actual_m > kEpiM)
-                        copy_l0c_to_ub(ub_epi_bf16[0], l0c_tile.offset_nz_m(kEpiM), actual_m - kEpiM, MAD_N_WV, asc_dual_dst_mode::DUAL_DST_DISABLE, 1);
+                    if (actual_m > split_m)
+                        copy_l0c_to_ub(ub_epi_bf16[0], l0c_tile.offset_nz_m(split_m), actual_m - split_m, MAD_N_WV, asc_dual_dst_mode::DUAL_DST_DISABLE, 1);
                     set_intra_block(PIPE_FIX, 1, kWvEpilogueSlot);
                 }
 
@@ -321,7 +330,7 @@ __aicore__ __forceinline__ void v41f_wv_o_proj_28core_body(const WvOProjArgs& ar
             wait_intra_block(PIPE_MTE1, 0, kOL1BSlotBase + l1_stage_idx);
             wait_intra_block(PIPE_MTE1, 1, kOL1BSlotBase + l1_stage_idx);
             wait<PIPE_MTE2, PIPE_MTE1>(kOL1Full, l1_stage_idx);
-            if (step_idx == 0)
+            if (first_tile and step_idx == 0)
                 wait<PIPE_MTE2, PIPE_MTE1>(kOSFBFull);
 
             const l1_ptr<float8_e4m3_t, Major::K> l1b_o_cur(actual_o_n, BLOCK_K, l1b_o[l1_stage_idx].addr);
@@ -430,8 +439,8 @@ __aicore__ __forceinline__ void v41f_wv_o_proj_28core_body(const WvOProjArgs& ar
         const uint32_t sf_half_bytes = ceil_div(actual_m, FRAC_MN) * kMadSFK * kDataBlockBytes;
         auto mid_tile = reinterpret_cast<__gm__ uint8_t*>(mid);
         auto sf_tile = reinterpret_cast<__gm__ uint8_t*>(mid_sf);
-        const uint32_t row_offset = subblock_idx * kEpiM;
-        const uint32_t num_rows = actual_m > row_offset ? min(actual_m - row_offset, kEpiM) : 0;
+        const uint32_t row_offset = subblock_idx * split_m;
+        const uint32_t num_rows = actual_m > row_offset ? min(actual_m - row_offset, split_m) : 0;
         const uint32_t pitch_rows = num_rows | 1;
         const uint32_t sf_bytes = ceil_div(num_rows, FRAC_MN) * kMadSFK * kDataBlockBytes;
         const uint32_t sf_row_offset_bytes = (row_offset / FRAC_MN) * kMadSFK * kDataBlockBytes;
@@ -499,10 +508,33 @@ __aicore__ __forceinline__ void v41f_wv_o_proj_28core_body(const WvOProjArgs& ar
     }
 }
 
-template <uint32_t BLOCK_M>
-__global__ __mix__(1, 2) void v41f_wv_o_proj_kernel_28core(WvOProjArgs) {
+// Split M into balanced groups of FRAC_MN rows. Only the last group
+// may be partial. Every tile owns a disjoint region of both workspaces.
+template <uint32_t BLOCK_M, bool kSingleTile>
+__global__ __mix__(1, 2) void v41f_wv_o_proj_28core_kernel(WvOProjArgs) {
     asc_init();
-    v41f_wv_o_proj_28core_body<BLOCK_M>(get_replicated_args<WvOProjArgs>());
+    const auto& args = get_replicated_args<WvOProjArgs>();
+    if constexpr (kSingleTile) {
+        v41f_wv_o_proj_28core_body<BLOCK_M, kSingleTile>(args, true);
+    } else {
+        const uint32_t tiles = ceil_div(args.shape_m, BLOCK_M);
+        const uint32_t groups = ceil_div(args.shape_m, FRAC_MN);
+        const uint32_t base = groups / tiles, extra = groups % tiles;
+        for (uint32_t i = 0, row = 0; i < tiles; ++i) {
+            const uint32_t rows = min(args.shape_m - row, (base + (i < extra)) * FRAC_MN);
+            auto tile = args;
+            tile.x += uint64_t(row) * kNumGroups * kWvInputDim;
+            tile.x_sf += row;
+            tile.mid += uint64_t(row) * kMidDim;
+            tile.mid_sf += uint64_t(row) * (kMidDim / MX_SF_DIVISOR);
+            tile.y += uint64_t(row) * kHidden;
+            tile.shape_m = rows;
+            v41f_wv_o_proj_28core_body<BLOCK_M, kSingleTile>(tile, i == 0);
+            // Drain the local pipelines before reusing L1, L0 and UB.
+            asc_sync_pipe(PIPE_ALL);
+            row += rows;
+        }
+    }
 }
 
 } // namespace deep_gemm::experimental
