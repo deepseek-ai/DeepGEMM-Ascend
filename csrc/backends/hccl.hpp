@@ -1,5 +1,9 @@
 #pragma once
 
+#include <algorithm>
+#include <optional>
+#include <cstdio>
+#include <cstdlib>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -129,8 +133,32 @@ private:
         uint32_t* layers = nullptr;
         uint32_t num_layers = 0;
         DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
-        DJ_HOST_ASSERT(num_layers > 1, "UBMEM requires network layer 1; got {} layers", num_layers);
-        const uint32_t layer = layers[1];
+        DJ_HOST_ASSERT(num_layers > 0, "No HCCL network layers available");
+        // Copy HCCL-owned storage before further rank-graph queries.
+        std::vector<uint32_t> candidates(layers, layers + num_layers);
+        if (candidates.size() > 1)
+            std::swap(candidates[0], candidates[1]);
+        std::optional<uint32_t> selected_layer;
+        for (const auto candidate : candidates) {
+            bool connected = true;
+            for (uint32_t peer = 0; peer < num_ranks and connected; ++peer) {
+                if (peer == rank_idx) continue;
+                CommLink* links = nullptr;
+                uint32_t count = 0;
+                DG_HCCL_CHECK(HcclRankGraphGetLinks(comm, candidate, rank_idx, peer, &links, &count));
+                bool found = false;
+                for (uint32_t i = 0; i < count; ++i)
+                    found |= links[i].linkAttr.linkProtocol == COMM_PROTOCOL_UB_MEM;
+                connected &= found;
+            }
+            if (connected) { selected_layer = candidate; break; }
+        }
+        DJ_HOST_ASSERT(selected_layer.has_value(), "No network layer provides UBMEM to every peer");
+        const auto layer = *selected_layer;
+        if (std::getenv("DG_TRACE_UBMEM_LAYER") != nullptr) {
+            std::fprintf(stderr, "[DeepGEMM] protocol=UB_MEM rank=%u peers=%u layer=%u\n",
+                         rank_idx, num_ranks - 1, layer);
+        }
 
         std::vector<HcclChannelDesc> descriptors;
         descriptors.reserve(num_ranks - 1);
