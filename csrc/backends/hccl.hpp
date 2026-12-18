@@ -50,9 +50,13 @@ private:
     };
 
 public:
-    void init_urma(uint32_t num_jetties) {
+    const UrmaChannels& init_urma(uint32_t num_jetties, UrmaMode mode = UrmaMode::SinglePlane) {
         if (urma == nullptr)
-            urma = std::make_unique<UrmaChannels>(comm, buffer, num_bytes, rank_idx, num_ranks, num_jetties, memory_tag);
+            urma = std::make_unique<UrmaChannels>(comm, buffer, num_bytes, rank_idx, num_ranks,
+                                                  num_jetties, memory_tag, mode);
+        DJ_HOST_ASSERT(urma->mode == mode and urma->jetty_map.num_jetties == num_jetties,
+                       "Cannot change the URMA queue layout on a live buffer");
+        return *urma;
     }
 
     static std::shared_ptr<HCCLSymmetricBuffer> acquire(
