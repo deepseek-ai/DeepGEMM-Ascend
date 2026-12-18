@@ -63,6 +63,15 @@ class SymmBuffer:
          self.l1_acts, self.l1_acts_sf, self.l2_acts, self.l2_acts_sf,
          self._expert_recv_count) = slice_input_buffers(self.handle)
 
+    def enable_urma(self) -> None:
+        """Enable URMA collectively on a dedicated buffer before graph capture.
+
+        Low-latency BF16 launches without RMSNorm use URMA for remote peers.
+        HCCL supplies local ranks and available planes. Local copies and other
+        launches use MTE. Serialize uses of this buffer.
+        """
+        self.handle.enable_urma()
+
     def destroy(self) -> None:
         """Drop this owner's references; views require another live owner of the allocation."""
         self.handle = None

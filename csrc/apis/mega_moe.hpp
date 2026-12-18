@@ -52,6 +52,7 @@ struct SymmBuffer {
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
         auto allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
+        lease = allocation;
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
@@ -64,16 +65,45 @@ struct SymmBuffer {
         }, torch::TensorOptions().dtype(torch::kInt8).device(device));
     }
 
+    void enable_urma() {
+        const auto allocation = lease.lock();
+        DJ_HOST_ASSERT(allocation and dedicated, "URMA requires a dedicated MegaMoE buffer");
+        if (routing.jetties.num_jetties)
+            return;
+        const c10::DeviceGuard guard(buffer.device());
+        const auto local = allocation->local_ranks();
+        if (local.size() == buffer_ptrs.size())
+            return;
+        for (const auto peer : local) {
+            DJ_HOST_ASSERT(peer < buffer_ptrs.size());
+            routing.local_ranks[peer / 64] |= uint64_t{1} << (peer % 64);
+        }
+        routing.jetties = allocation->init_urma(kNumAICores, UrmaMode::Auto).jetty_map;
+    }
+
+    const layout::UrmaRouting& get_routing() const { return routing; }
+
     layout::Workspace get_workspace(layout::Config config) {
         const layout::Workspace workspace{config, num_max_progress_blocks};
         DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= config.get_num_max_progress_blocks(),
                        "The view requires more progress blocks than its base reserves");
         DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
+        // A different layout could overwrite cached Jetty state in the padding.
+        if (num_max_progress_blocks == 0)
+            payload_end = workspace.next_offset;
+        if (workspace.next_offset != payload_end) {
+            DJ_HOST_ASSERT(!routing.jetties.num_jetties, "Cannot reinterpret an active URMA buffer");
+            dedicated = false;
+        }
         num_max_progress_blocks = workspace.num_max_progress_blocks;
         return workspace;
     }
 
 private:
+    std::weak_ptr<HCCLSymmetricBuffer> lease;
+    layout::UrmaRouting routing;
+    uint64_t payload_end = 0;
+    bool dedicated = true;
     uint32_t num_max_progress_blocks = 0;
 };
 
@@ -228,6 +258,7 @@ static void fp8_fp4_mega_moe(
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
+        .routing = handle.get_routing(),
     });
 }
 
@@ -236,6 +267,7 @@ static void register_apis(py::module_& m) {
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
+        .def("enable_urma", &SymmBuffer::enable_urma)
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,

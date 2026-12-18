@@ -59,6 +59,16 @@ public:
         return *urma;
     }
 
+    std::vector<uint32_t> local_ranks() const {
+        if (num_ranks == 1)
+            return {rank_idx};
+        uint32_t* ranks = nullptr;
+        uint32_t count = 0;
+        DG_HCCL_CHECK(HcclRankGraphGetRanksByLayer(comm, 0, &ranks, &count));
+        DJ_HOST_ASSERT(ranks and count > 0 and count <= num_ranks);
+        return {ranks, ranks + count};
+    }
+
     static std::shared_ptr<HCCLSymmetricBuffer> acquire(
         const std::string& group_name,
         uint32_t rank_idx,

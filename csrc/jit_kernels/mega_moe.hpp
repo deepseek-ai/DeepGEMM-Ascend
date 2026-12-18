@@ -20,6 +20,7 @@ struct MegaMoEArgs {
     void* rms_weight;
     float rms_eps;
     std::optional<bool> low_latency;
+    mega_moe::layout::UrmaRouting routing;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -39,14 +40,17 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
+    const bool use_urma = args.routing.jetties.num_jetties != 0 and is_low_latency and
+                          args.y.scalar_type() == torch::kBFloat16 and args.rms_weight == nullptr;
     const auto code = std::format(R"(
-#include <deep_gemm/mega_moe.hpp>
+{}#include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
+        use_urma ? "#define DG_MEGA_MOE_URMA 1\n" : "",
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
@@ -59,9 +63,15 @@ static void __instantiate() {{
     const auto kernel = jit->compile("mega_moe", code);
 
     const auto stream = get_current_npu_stream();
-    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
-                args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
-                args.sym_buffer, args.rms_weight, args.rms_eps);
+    const auto launch = [&](const auto& buffer) {
+        jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
+                    args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens,
+                    args.activation_clamp, buffer, args.rms_weight, args.rms_eps);
+    };
+    if (use_urma)
+        launch(mega_moe::layout::UrmaBuffer{args.sym_buffer, args.routing});
+    else
+        launch(args.sym_buffer);
 }
 
 } // namespace deep_gemm

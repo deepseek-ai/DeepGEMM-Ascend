@@ -64,14 +64,9 @@ struct Jetty {
         init(reinterpret_cast<__gm__ void*>(channel_table_addr), location.channel_idx);
     }
 
-    // Each caller-owned stage has kNumWQEPerStage slots, with NOP in the last slot.
-    __aicore__ void init(__gm__ void* channels, uint32_t channel_idx) {
-        if constexpr (kNumRanks == 1) {
-            state->head = state->committed_head = state->start_head = 0;
-            state->completions = state->completed = 0;
-            return;
-        }
-        // Initialize each reusable NOP template once.
+    // A buffer may cache its channel state in GM between launches, but
+    // descriptor templates live in UB and must be restored on every launch.
+    __aicore__ void init_nop_templates() {
         for (uint32_t stage_idx = 0; stage_idx < kNumWQEStages; ++ stage_idx) {
             const auto nop = wqe_stages + (static_cast<uint64_t>(stage_idx + 1) * kNumWQEPerStage - 1) * kNumWQEBBBytes / sizeof(uint64_t);
             nop[0] = kNopHeader | (5ULL << 16) | (1ULL << 19) | (1ULL << 21);
@@ -79,6 +74,16 @@ struct Jetty {
             for (uint32_t word_idx = 1; word_idx < kNumWQEBBBytes / sizeof(uint64_t); ++ word_idx)
                 nop[word_idx] = 0;
         }
+    }
+
+    // Each caller-owned stage has kNumWQEPerStage slots, with NOP in the last slot.
+    __aicore__ void init(__gm__ void* channels, uint32_t channel_idx) {
+        if constexpr (kNumRanks == 1) {
+            state->head = state->committed_head = state->start_head = 0;
+            state->completions = state->completed = 0;
+            return;
+        }
+        init_nop_templates();
         assert(channels != nullptr);
         const auto table = static_cast<__gm__ uint64_t*>(channels);
         const auto channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + channel_idx));

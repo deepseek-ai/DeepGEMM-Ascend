@@ -4,6 +4,7 @@
 #include <type_traits>
 
 #include <deep_gemm/common.hpp>
+#include <deep_gemm/comm/urma_queue.hpp>
 #include <deep_gemm/layout/sym_buffer.hpp>
 
 namespace deep_gemm::mega_moe::layout {
@@ -16,6 +17,20 @@ constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;
 constexpr uint32_t kNumMaxRanks = 256, kNumMaxExperts = 1024, kNumMaxLocalExperts = 512;
 
 using deep_gemm::layout::SymBuffer;
+
+struct UrmaRouting {
+    urma::JettyMap jetties;
+    uint64_t local_ranks[kNumMaxRanks / 64]{};
+
+    __aicore__ bool is_remote(uint32_t peer) const {
+        return (local_ranks[peer / 64] & (uint64_t{1} << (peer % 64))) == 0;
+    }
+};
+
+struct UrmaBuffer {
+    SymBuffer sym_buffer;
+    UrmaRouting routing;
+};
 
 // Align major GM buffer regions to 512 bytes; L2 sectors are 128 bytes
 constexpr uint64_t kNumBufferAlignmentBytes = 512;
