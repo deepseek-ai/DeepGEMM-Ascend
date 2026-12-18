@@ -69,6 +69,10 @@ class SymmBuffer:
         Low-latency BF16 launches without RMSNorm use URMA for remote peers.
         HCCL supplies local ranks and available planes. Local copies and other
         launches use MTE. Serialize uses of this buffer.
+
+        Small batches can use MTE for part or all of dispatch. If a rank
+        exceeds its transfer budget it drains outstanding reads and switches
+        to MTE for the remaining dispatch and combine.
         """
         self.handle.enable_urma()
 

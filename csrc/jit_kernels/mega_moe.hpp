@@ -42,6 +42,20 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     }
     const bool use_urma = args.routing.jetties.num_jetties != 0 and is_low_latency and
                           args.y.scalar_type() == torch::kBFloat16 and args.rms_weight == nullptr;
+    // Bound the JIT cache to four URMA schedules. Exact token counts stay
+    // dynamic, including partial batches and graph replay.
+    std::string policy;
+    if (use_urma) {
+        policy = "#define DG_MEGA_MOE_URMA 1\n";
+        // Each progress shard has 11 two-bit counters above the low byte.
+        constexpr uint32_t max_panels = 11 * mega_moe::layout::kNumProgressShards;
+        if (args.num_tokens <= 128 and config.intermediate_hidden / mega_moe::layout::BLOCK_N <= max_panels)
+            policy += "#define DG_URMA_SMALL 1\n";
+        else if (args.num_tokens <= 256)
+            policy += "#define DG_URMA_MTE_FIRST 1\n";
+        if (args.num_tokens <= 512)
+            policy += "#define DG_URMA_LOOKAHEAD 1\n";
+    }
     const auto code = std::format(R"(
 {}#include <deep_gemm/mega_moe.hpp>
 
@@ -50,7 +64,7 @@ static void __instantiate() {{
 }}
 
 )",
-        use_urma ? "#define DG_MEGA_MOE_URMA 1\n" : "",
+        policy,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,

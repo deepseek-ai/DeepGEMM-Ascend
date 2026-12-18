@@ -74,6 +74,15 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
     const uint32_t domain_idx = core_idx / kNumAICoresPerDomain;
     const uint32_t local_core_idx = core_idx % kNumAICoresPerDomain;
 
+    // Lookahead and assignment must use the same cyclic rotation.
+    const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0,
+                                   num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
+    const auto next_task = [&](BlockPhase phase) __aicore__ {
+        const uint32_t idx = static_cast<uint32_t>(phase) - 1;
+        constexpr uint32_t width = kNumAICoresPerDomain;
+        return state.task_base[idx] + (local_core_idx + width - phase_offsets[idx] % width) % width;
+    };
+
     while (true) {
         BlockPhase phase;
         if (shared_l1_base < num_shared_l1_tasks) {
@@ -85,27 +94,50 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
             if (not metadata_ready or (l1_base >= num_l1_tasks and l2_base >= num_l2_tasks))
                 return ~uint32_t{0};
 
+#if DG_URMA_LOOKAHEAD
+            // Look ahead from this core's own next Gate and Down tasks.
+            const uint32_t gate = next_task(BlockPhase::kLinear1);
+            const uint32_t down = next_task(BlockPhase::kLinear2);
+            if (gate >= num_l1_tasks and down >= num_l2_tasks) {
+                l1_base = num_l1_tasks;
+                l2_base = num_l2_tasks;
+                continue;
+            }
+            const bool is_linear1 = down >= num_l2_tasks or
+                (gate < num_l1_tasks and gate / num_local_n_blocks[0] <= down / num_local_n_blocks[1] + 2);
+#else
+            // In the largest URMA bucket one extra M block keeps the next
+            // Down wave supplied and starts the return path earlier.
+#if DG_MEGA_MOE_URMA
+            constexpr uint32_t lookahead_blocks = 1;
+#else
+            constexpr uint32_t lookahead_blocks = 2;
+#endif
             // Prepare the next Linear2 wave with Linear1 lookahead
             bool is_linear1 = l2_base >= num_l2_tasks;
             if (not is_linear1 and l1_base < num_l1_tasks) {
                 const uint32_t required_linear1_task_end = ceil_div(min(l2_base + kNumAICoresPerDomain, num_l2_tasks),
                     num_local_n_blocks[1]) * num_local_n_blocks[0];
-                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain);
+                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? lookahead_blocks * num_local_n_blocks[0] : kNumAICoresPerDomain);
             }
+#endif
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }
 
         // Partition N-blocks across locality domains; distribute each domain's tasks cyclically.
-        const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0, num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
         const uint32_t phase_idx = static_cast<uint32_t>(phase) - 1;
-        const uint32_t local_task_idx = state.task_base[phase_idx] +
-            (local_core_idx + kNumAICoresPerDomain - phase_offsets[phase_idx] % kNumAICoresPerDomain) % kNumAICoresPerDomain;
+        const uint32_t local_task_idx = next_task(phase);
         state.task_base[phase_idx] += kNumAICoresPerDomain;
         if (local_task_idx < num_tasks[phase_idx]) {
             block_phase = phase;
             const uint32_t local_n = num_local_n_blocks[phase_idx];
             const uint32_t pool_block_idx = local_task_idx / local_n;
-            const uint32_t n_block_idx = domain_idx * local_n + local_task_idx % local_n;
+            uint32_t n_block_idx = domain_idx * local_n + local_task_idx % local_n;
+#if DG_URMA_SMALL
+            // Adjacent Gate tiles produce the two halves of one Down K tile.
+            if (phase == BlockPhase::kLinear1)
+                n_block_idx = (local_task_idx % local_n) * kNumLocalityDomains + domain_idx;
+#endif
             return pool_block_idx * (local_n * kNumLocalityDomains) + n_block_idx;
         }
     }

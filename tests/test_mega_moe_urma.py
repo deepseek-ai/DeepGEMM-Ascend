@@ -35,8 +35,9 @@ def main():
         raise ValueError('Run on at least two nodes')
     case = MegaMoECase(dist.group.WORLD, 5120, 2304, world * 7, 6, 32768, 1, with_baseline=False)
     # Run the original MTE specialization on the same inputs before enabling URMA.
-    cases = [(n, 'uniform') for n in (32, 64, 128, 137, 256, 512, 1024, 1025)]
-    cases.extend([(256, 'concentrated'), (64, 'masked')])
+    sizes = (32, 64, 128, 129, 137, 256, 257, 512, 513, 1024, 1025)
+    cases = [(n, 'uniform') for n in sizes]
+    cases.extend([(128, 'concentrated'), (256, 'concentrated'), (64, 'masked'), (513, 'masked')])
     try:
         expected = [run(case, *args) for args in cases]
         case.buffer.enable_urma()

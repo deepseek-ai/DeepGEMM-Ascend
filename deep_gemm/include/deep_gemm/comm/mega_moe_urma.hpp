@@ -13,7 +13,14 @@ constexpr PipeEvent<PIPE_MTE3, PIPE_S> kWQEDone{0}, kSubmitReady{3};
 template <const auto& kWorkspace>
 struct UrmaTransfers {
     static constexpr uint32_t kRows = layout::BLOCK_M / kNumAICores;
-    static constexpr uint32_t kStages = 2, kEntries = 2 * kRows + 1;
+#if DG_URMA_SMALL
+    static constexpr uint32_t kEntries = kRows + 1;  // Only Combine uses the Jetty.
+    static constexpr uint32_t kRouteBytes = kWorkspace.config.get_num_ring_blocks() * kRows * sizeof(uint32_t);
+#else
+    static constexpr uint32_t kEntries = 2 * kRows + 1;
+    static constexpr uint32_t kRouteBytes = 0;
+#endif
+    static constexpr uint32_t kStages = 2;
     using State = urma::State<kWorkspace.config.num_ranks>;
     static constexpr uint32_t kStateBytes = aligned(sizeof(State), 256);
     static constexpr uint32_t kScratchBytes = kStateBytes + kStages * kEntries * urma::kNumWQEBBBytes;
@@ -27,6 +34,7 @@ struct UrmaTransfers {
     __ubuf__ State* state;
     urma::Jetty<kWorkspace.config.num_ranks, kStages, kEntries, kWQEDone> jetty;
     uint32_t max_blocks, read_tail;
+    bool cold_start;
 
     __aicore__ UrmaTransfers(__gm__ uint8_t* buffer, uint32_t rank_idx, uint32_t core_idx,
                              const urma::JettyMap& map, __ubuf__ uint8_t* scratch):
@@ -38,7 +46,8 @@ struct UrmaTransfers {
             notify<PIPE_MTE2, PIPE_S>(kStateLoaded);
             wait<PIPE_MTE2, PIPE_S>(kStateLoaded);
         }
-        if (not kCacheState or state->sq == 0)
+        cold_start = not kCacheState or state->sq == 0;
+        if (cold_start)
             jetty.init(map, core_idx);
         else
             jetty.init_nop_templates();
@@ -46,7 +55,7 @@ struct UrmaTransfers {
         read_tail = state->completed;
         // Budget two READs and one WRITE per row, a checkpoint per block,
         // a final checkpoint for all WRITEs and the SQ guard.
-        constexpr uint32_t per_block = 3 * kRows + 1;
+        constexpr uint32_t per_block = kEntries == kRows + 1 ? kRows : 3 * kRows + 1;
         const uint32_t sq_limit = state->sq_depth > 5 ? (state->sq_depth - 5) / per_block : 0;
         max_blocks = min(kWorkspace.config.get_num_ring_blocks(), min(sq_limit, state->cq_depth - 1));
     }
@@ -78,13 +87,26 @@ struct UrmaTransfers {
         state->head = jetty.write_at(state->head, peer, offset, src, kWorkspace.config.hidden * sizeof(bfloat16_t));
     }
 
-    __aicore__ void submit(bool checkpoint) {
+    // Staging descriptors does not expose them to the NIC. This allows
+    // small batches to prepare Combine while Down is still producing data.
+    __aicore__ void stage(bool checkpoint) {
         if (checkpoint)
             jetty.checkpoint();
         jetty.flush_stage();
-        notify<PIPE_MTE3, PIPE_S>(kSubmitReady);
+        if (state->head != state->committed_head)
+            notify<PIPE_MTE3, PIPE_S>(kSubmitReady);
+    }
+
+    __aicore__ void submit_staged() {
+        if (state->head == state->committed_head)
+            return;
         wait<PIPE_MTE3, PIPE_S>(kSubmitReady);
         jetty.commit();
+    }
+
+    __aicore__ void submit(bool checkpoint) {
+        stage(checkpoint);
+        submit_staged();
     }
 
     __aicore__ bool read_completed() {
@@ -101,7 +123,10 @@ struct UrmaTransfers {
         if constexpr (not kCacheState)
             return;
         asc_sync_data_barrier(DSB_UB);
-        copy_ub_to_gm(cache, scratch, 1, kStateBytes, kStateBytes, static_cast<asc_store_l2_cache_mode>(12));
+        // Peer addresses and registration tokens are immutable for this lease.
+        static_assert(__builtin_offsetof(State, peers) <= 128);
+        const uint32_t bytes = cold_start ? kStateBytes : 128;
+        copy_ub_to_gm(cache, scratch, 1, bytes, bytes, static_cast<asc_store_l2_cache_mode>(12));
     }
 };
 
