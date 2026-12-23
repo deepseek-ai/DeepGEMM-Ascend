@@ -173,7 +173,7 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
     constexpr l0b_ptr<qk_dtype_t> l0b(kSplitKV, kHeadDim);
     constexpr uint32_t kNumL0BStages = l0b.offset(2) <= L0BSizeBytes ? 2 : 1;
     constexpr l0c_ptr<float> l0c(2 * kHeadPitch, kSplitKV);
-    constexpr ub_ptr<bfloat16_t> ub_score(2 * kHeadPitch, kSplitKV);
+    constexpr ub_ptr<float> ub_score(kHeadPitch, kSplitKV);
     constexpr ub_ptr<bfloat16_t> ub_weights(1, aligned(2 * kNumHeads, 16u), ub_score.offset(kNumScoreStages));
     constexpr ub_ptr<bfloat16_t> ub_q_block_logits(1, 2 * kMaxOutputTokens, ub_weights.offset(1));
     constexpr ub_ptr<uint16_t> ub_mapping(1, 2 * kMaxOutputTokens / kSparseBlockKV + 128, ub_q_block_logits.offset(1));
@@ -333,26 +333,28 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                     asc_sync_notify(PIPE_MTE1, PIPE_M, b_event);
                     asc_sync_wait(PIPE_MTE1, PIPE_M, b_event);
                 }
-                const uint32_t score_stage_idx = owner_stages[pair_idx]++ % kNumScoreStages;
-                const uint32_t m = query_mask == 3 ? 2 * kHeadPitch : kHeadPitch;
-                const auto result = l0c[l0c_stage_idx].as_mad_aligned(m, issued_n);
-                const auto lhs = query_mask == 3 ? pair[pair_idx] : single[pair_idx * 2 + (query_mask == 2)];
-                mad(result, lhs, rhs, m, issued_n, kHeadDim, asc_unit_flag_mode::ENABLE_UPDATE, true);
-                if (release_kv)
-                    l0b_stage_idx = (l0b_stage_idx + 1) % kNumL0BStages;
                 const uint32_t owner = pair_idx;
-                wait_intra_block(PIPE_FIX, owner, score_stage_idx);
-                copy_l0c_to_ub(ub_score[score_stage_idx].as_mad_aligned(m, issued_n), result, m, issued_n,
-                               asc_dual_dst_mode::DUAL_DST_DISABLE, owner, asc_quant_mode::F322BF16,
-                               true, false, asc_unit_flag_mode::ENABLE_UPDATE);
-                set_intra_block(PIPE_FIX, owner, score_stage_idx);
+                const uint32_t num_sub = query_mask == 3 ? 2u : 1u;
+                for (uint32_t q_sub = 0; q_sub < num_sub; ++ q_sub) {
+                    const uint32_t local_q = (query_mask == 3) ? q_sub : (query_mask == 2 ? 1u : 0u);
+                    const uint32_t score_stage_idx = owner_stages[pair_idx]++ % kNumScoreStages;
+                    const auto result = l0c[l0c_stage_idx].as_mad_aligned(kHeadPitch, issued_n);
+                    mad(result, single[pair_idx * 2 + local_q], rhs, kHeadPitch, issued_n, kHeadDim,
+                        asc_unit_flag_mode::ENABLE_UPDATE, true);
+                    wait_intra_block(PIPE_FIX, owner, score_stage_idx);
+                    copy_l0c_to_ub(ub_score[score_stage_idx].as_mad_aligned(kHeadPitch, issued_n), result, kHeadPitch, issued_n,
+                                   asc_dual_dst_mode::DUAL_DST_DISABLE, owner, asc_quant_mode::NoQuant,
+                                   true, false, asc_unit_flag_mode::ENABLE_UPDATE);
+                    set_intra_block(PIPE_FIX, owner, score_stage_idx);
+                    l0c_stage_idx ^= 1;
+                }
                 if (release_kv) {
+                    l0b_stage_idx = (l0b_stage_idx + 1) % kNumL0BStages;
                     asc_sync_notify(PIPE_M, PIPE_MTE1, b_event);
                     if constexpr (!kFirst)
                         asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(2 + kv_stage_idx));
                     kv_stage_idx = (kv_stage_idx + 1) % kNumKVStages;
                 }
-                l0c_stage_idx ^= 1;
             }
         }
         if constexpr (!kFirst)
@@ -444,34 +446,33 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                     prefetch_kv(kv_split_idx + kNumKVStages, 0, 1);
                 if (aiv_idx == pair_idx) {
                     const uint32_t issued_n = (SplitKV::num_blocks(kv_split->control) * kSparseBlockKV + 127) / 128 * 128;
-                    const uint32_t score_stage_idx = owner_stage++ % kNumScoreStages;
-                    wait_intra_block(PIPE_V, aiv_idx, score_stage_idx);
-                    const auto reduce = [&](auto num_elems) __aicore__ {
-                        auto current_weights = q_block_stage == 0 ? ub_weights.ptr() : next_weights.ptr();
-                        auto current_mapping = q_block_stage == 0 ? ub_mapping.ptr() : next_ub_mapping.ptr();
-                        constexpr uint32_t kNumElems = decltype(num_elems)::value;
-                        const uint32_t num_blocks = SplitKV::num_blocks(kv_split->control);
-                        // Keep VF selection counts independent to avoid compiler-generated stack spills.
-                        const auto control = reinterpret_cast<__gm__ volatile uint32_t*>(&kv_split->control);
-                        const uint32_t num_blocks1 = (*control >> SplitKV::kNumBlocksShift) & 127u;
-                        const uint32_t begin0 = (kv_split->map_begins[pair_idx] & 65535u);
-                        const uint32_t begin1 = (kv_split->map_begins[pair_idx] >> 16);
-                        if (query_mask == 3)
-                            vf_sparse_mqa_logits_reduce_scatter<kSparseBlockKV, kNumElems, kNumHeads, 2>(
-                                ub_score[score_stage_idx].ptr(), current_weights, ub_q_block_logits.ptr(), current_mapping, begin0, begin1, num_blocks, num_blocks1, output_begins[0], output_begins[1]);
-                        else
+                    const uint32_t num_sub = query_mask == 3 ? 2u : 1u;
+                    for (uint32_t q_sub = 0; q_sub < num_sub; ++ q_sub) {
+                        const uint32_t score_stage_idx = owner_stage++ % kNumScoreStages;
+                        wait_intra_block(PIPE_V, aiv_idx, score_stage_idx);
+                        const auto reduce = [&](auto num_elems) __aicore__ {
+                            auto current_weights = q_block_stage == 0 ? ub_weights.ptr() : next_weights.ptr();
+                            auto current_mapping = q_block_stage == 0 ? ub_mapping.ptr() : next_ub_mapping.ptr();
+                            constexpr uint32_t kNumElems = decltype(num_elems)::value;
+                            const uint32_t num_blocks = SplitKV::num_blocks(kv_split->control);
+                            const uint32_t begin0 = (kv_split->map_begins[pair_idx] & 65535u);
+                            const uint32_t begin1 = (kv_split->map_begins[pair_idx] >> 16);
+                            const uint32_t local_q = (query_mask == 3) ? q_sub : (query_mask == 2 ? 1u : 0u);
+                            const uint32_t map_begin = (query_mask == 3 && q_sub == 1) ? begin1 : begin0;
                             vf_sparse_mqa_logits_reduce_scatter<kSparseBlockKV, kNumElems, kNumHeads, 1>(
-                                ub_score[score_stage_idx].ptr(), current_weights + (query_mask == 2 ? kNumHeads : 0),
-                                ub_q_block_logits.ptr() + (query_mask == 2 ? kMaxOutputTokens : 0),
-                                current_mapping, begin0, begin1, num_blocks, num_blocks1, output_begins[query_mask == 2], 0);
-                    };
-                    switch (issued_n) {
-                        case 128: reduce(std::integral_constant<uint32_t, 128>{}); break;
-                        case 256: reduce(std::integral_constant<uint32_t, 256>{}); break;
-                        case 384: reduce(std::integral_constant<uint32_t, 384>{}); break;
-                        case 512: reduce(std::integral_constant<uint32_t, 512>{}); break;
+                                ub_score[score_stage_idx].ptr(),
+                                current_weights + local_q * kNumHeads,
+                                ub_q_block_logits.ptr() + local_q * kMaxOutputTokens,
+                                current_mapping, map_begin, 0, num_blocks, 0, output_begins[local_q], 0);
+                        };
+                        switch (issued_n) {
+                            case 128: reduce(std::integral_constant<uint32_t, 128>{}); break;
+                            case 256: reduce(std::integral_constant<uint32_t, 256>{}); break;
+                            case 384: reduce(std::integral_constant<uint32_t, 384>{}); break;
+                            case 512: reduce(std::integral_constant<uint32_t, 512>{}); break;
+                        }
+                        set_intra_block(PIPE_V, aiv_idx, score_stage_idx);
                     }
-                    set_intra_block(PIPE_V, aiv_idx, score_stage_idx);
                 }
                 if (load_kv)
                     prefetch_kv(kv_split_idx + kNumKVStages, 1, 2);

@@ -69,88 +69,69 @@ __simd_callee__ inline void vf_mqa_logits_store_bf16(
 
 template <uint32_t kPageSize, uint32_t kNumElems, uint32_t kNumHeads, uint32_t SPLIT_KV, uint32_t kNumQueries>
 __simd_vf__ inline void vf_mqa_logits_reduce(
-    __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights,
+    __ubuf__ float* score, __ubuf__ bfloat16_t* weights,
     __ubuf__ bfloat16_t* line,
     uint32_t q_token_idx, uint32_t q_idx,
     uint32_t reversed_pairs
 ) {
     constexpr uint32_t kNumElemsPerVecReg = asc_get_vf_len() / sizeof(bfloat16_t);
+    constexpr uint32_t kNumFP32PerVecReg = asc_get_vf_len() / sizeof(float);
     constexpr uint32_t kNumVecRegs = kNumElems / kNumElemsPerVecReg;
     static_assert(kNumElems % kNumElemsPerVecReg == 0 and kNumVecRegs >= 1 and kNumVecRegs <= 4);
-    static_assert((kNumQueries == 1 or kNumQueries == 2) and (SPLIT_KV == 256 or SPLIT_KV == 512));
-    vector_bool mask = asc_create_mask_b16(PAT_ALL);
-    vector_bfloat16_t sum[kNumVecRegs][kNumQueries];
+    static_assert(kNumQueries == 1 and (SPLIT_KV == 256 or SPLIT_KV == 512));
+    const vector_bool mask_b16 = asc_create_mask_b16(PAT_ALL);
+    const vector_bool mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_float sum_lo[kNumVecRegs];
+    vector_float sum_hi[kNumVecRegs];
     #pragma unroll
     for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
-        #pragma unroll
-        for (uint32_t query_idx = 0; query_idx < kNumQueries; ++ query_idx)
-            asc_duplicate_scalar(sum[vec_idx][query_idx], static_cast<bfloat16_t>(0), mask);
+        asc_duplicate_scalar(sum_lo[vec_idx], 0.0f, mask_b32);
+        asc_duplicate_scalar(sum_hi[vec_idx], 0.0f, mask_b32);
     }
 
     const uint32_t qh0 = q_token_idx * kNumHeads;
-    const uint32_t qh1 = qh0 + kNumHeads;
     auto weight_ptr_0 = weights + q_idx * aligned(kNumHeads, kLogitsAlignElems);
-    auto weight_ptr_1 = weight_ptr_0 + aligned(kNumHeads, kLogitsAlignElems);
     auto score_ptr_0 = score + qh0 * kNumElems;
-    auto score_ptr_1 = score + qh1 * kNumElems;
     #pragma unroll 2
     for (uint32_t h = 0; h < kNumHeads; ++ h) {
-        vector_bfloat16_t w0, w1;
-        asc_loadalign_brc_postupdate(w0, weight_ptr_0, 1);
-        if constexpr (kNumQueries == 2)
-            asc_loadalign_brc_postupdate(w1, weight_ptr_1, 1);
+        vector_bfloat16_t w0_bf16;
+        vector_float w0;
+        asc_loadalign_brc_postupdate(w0_bf16, weight_ptr_0, 1);
+        asc_bfloat162float(w0, w0_bf16, mask_b16);
         #pragma unroll
         for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
-            vector_bfloat16_t score_0, score_1;
-            asc_loadalign_postupdate(score_0, score_ptr_0, kNumElemsPerVecReg);
-            asc_mula(sum[vec_idx][0], score_0, w0, mask);
-            if constexpr (kNumQueries == 2) {
-                asc_loadalign_postupdate(score_1, score_ptr_1, kNumElemsPerVecReg);
-                asc_mula(sum[vec_idx][1], score_1, w1, mask);
-            }
+            vector_float s_lo, s_hi;
+            asc_loadalign_postupdate(s_lo, score_ptr_0, kNumFP32PerVecReg);
+            asc_loadalign_postupdate(s_hi, score_ptr_0, kNumFP32PerVecReg);
+            asc_mula(sum_lo[vec_idx], s_lo, w0, mask_b32);
+            asc_mula(sum_hi[vec_idx], s_hi, w0, mask_b32);
         }
     }
 
     #pragma unroll
     for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
-        if constexpr (kPageSize == 64 and kNumQueries == 2) {
-            vector_bfloat16_t low, high, swapped0, swapped1;
-            asc_intlv(low, high, sum[vec_idx][0], sum[vec_idx][1]);
-            asc_deintlv(swapped0, swapped1, high, low);
-            uint32_t num_swap_elems = ((reversed_pairs >> vec_idx) & 1u) * kNumElemsPerVecReg;
-            const auto swap_mask = asc_update_mask_b16(num_swap_elems);
-            asc_select(sum[vec_idx][0], swapped0, sum[vec_idx][0], swap_mask);
-            asc_select(sum[vec_idx][1], swapped1, sum[vec_idx][1], swap_mask);
-            asc_storealign(line + vec_idx * kNumElemsPerVecReg, sum[vec_idx][0], mask);
-            asc_storealign(line + SPLIT_KV + vec_idx * kNumElemsPerVecReg, sum[vec_idx][1], mask);
-        } else {
-            #pragma unroll
-            for (uint32_t query_idx = 0; query_idx < kNumQueries; ++ query_idx)
-                vf_mqa_logits_store_bf16<kPageSize>(
-                    line + query_idx * SPLIT_KV, sum[vec_idx][query_idx], reversed_pairs, vec_idx);
-        }
+        vector_float even_f, odd_f;
+        asc_deintlv(even_f, odd_f, sum_lo[vec_idx], sum_hi[vec_idx]);
+        vector_uint16_t res_lo, res_hi;
+        vector_bfloat16_t out_bf16;
+        asc_float2bfloat16_rn_sat(reinterpret_cast<vector_bfloat16_t&>(res_lo), even_f, mask_b16);
+        asc_float2bfloat16_rn_sat_v2(reinterpret_cast<vector_bfloat16_t&>(res_hi), odd_f, mask_b16);
+        asc_or(reinterpret_cast<vector_uint16_t&>(out_bf16), res_lo, res_hi, mask_b16);
+        vf_mqa_logits_store_bf16<kPageSize>(line, out_bf16, reversed_pairs, vec_idx);
     }
 }
 
 template <uint32_t kPageSize, uint32_t kNumQTokensPerTile, uint32_t kNumHeads, uint32_t SPLIT_KV>
 __aicore__ inline uint32_t mqa_logits_reduce_queries(
-    __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weight,
+    __ubuf__ float* score, __ubuf__ bfloat16_t* weight,
     __ubuf__ bfloat16_t* line,
     uint32_t q_token_idx,
     uint32_t num_q_tokens_in_tile, uint32_t issued_n,
     uint32_t reversed_pairs
 ) {
-    uint32_t num_reduced_queries = 1;
+    (void)num_q_tokens_in_tile;
     const auto reduce = [&](auto num_elems) __aicore__ {
         constexpr uint32_t kNumElems = decltype(num_elems)::value;
-        if constexpr (kNumQTokensPerTile >= 2) {
-            if (q_token_idx + 1 < kNumQTokensPerTile and q_token_idx + 1 < num_q_tokens_in_tile) {
-                vf_mqa_logits_reduce<kPageSize, kNumElems, kNumHeads, SPLIT_KV, 2>(
-                    score, weight, line, q_token_idx, q_token_idx, reversed_pairs);
-                num_reduced_queries = 2;
-                return;
-            }
-        }
         vf_mqa_logits_reduce<kPageSize, kNumElems, kNumHeads, SPLIT_KV, 1>(
             score, weight, line, q_token_idx, q_token_idx, reversed_pairs);
     };
@@ -162,7 +143,7 @@ __aicore__ inline uint32_t mqa_logits_reduce_queries(
         case 4: reduce(std::integral_constant<uint32_t, 4 * kNumElemsPerVecReg>{}); break;
         default: ascendc_assert(false, "Unsupported issued_n for MQA logits reduction");
     }
-    return num_reduced_queries;
+    return 1u;
 }
 
 template <
@@ -236,12 +217,13 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr uint32_t kSharedUBBytes = kNumWeightStages * kNumQTokensPerBlock * kWeightStride * sizeof(bfloat16_t)
         + kNumSFUBStages * kSFUBRows * kSFPairs * sizeof(int16_t) + asc_get_vf_len();
 
-    // Reserve one score and two logits buffers per stage.
-    constexpr uint32_t kScoreStageBytes = (MAD_M_PADDED + 2 * kNumQTokensPerTile) * SPLIT_KV * sizeof(bfloat16_t);
+    // Reserve one FP32 score and two BF16 logits buffers per stage.
+    constexpr uint32_t kScoreStageBytes = MAD_M_PADDED * SPLIT_KV * sizeof(float)
+        + 2 * kNumQTokensPerTile * SPLIT_KV * sizeof(bfloat16_t);
     constexpr uint32_t kScoreCapacity = (kUBBudgetBytes - kSharedUBBytes) / kScoreStageBytes;
     constexpr uint32_t kNumScoreStages = kScoreCapacity < 3 ? kScoreCapacity : 3;
-    static_assert(kNumScoreStages >= 2);
-    constexpr ub_ptr<bfloat16_t> ub_accum(MAD_M_PADDED, SPLIT_KV, 0);
+    static_assert(kNumScoreStages >= 1);
+    constexpr ub_ptr<float> ub_accum(MAD_M_PADDED, SPLIT_KV, 0);
     constexpr ub_ptr<bfloat16_t> ub_weights(kNumQTokensPerBlock, kWeightStride, ub_accum.offset(kNumScoreStages));
     constexpr ub_ptr<bfloat16_t> ub_logits(kNumQTokensPerTile, SPLIT_KV, ub_weights.offset(kNumWeightStages));
     constexpr ub_ptr<bfloat16_t> ub_logits_head(1, asc_get_vf_len() / sizeof(bfloat16_t), ub_logits.offset(2 * kNumScoreStages));
@@ -431,7 +413,7 @@ __aicore__ inline void mqa_logits_core_impl(
                         wait_intra_block(PIPE_FIX, accum_owner, 0);
                     const auto accum_tile = ub_accum[accum_stage_idx].as_mad_aligned(num_m_rows, issued_n);
                     copy_l0c_to_ub(accum_tile, l0c_tile, num_m_rows, issued_n, asc_dual_dst_mode::DUAL_DST_DISABLE,
-                                   accum_owner, infer_quant_mode<bfloat16_t, float>(), true, false,
+                                   accum_owner, infer_quant_mode<float, float>(), true, false,
                                    asc_unit_flag_mode::ENABLE_UPDATE);
                     set_intra_block(PIPE_FIX, accum_owner, 0);
                     ++ num_active_tiles;

@@ -23,19 +23,20 @@ __aicore__ constexpr uint32_t get_num_kv_split_blocks(uint32_t num_blocks, uint3
 
 template <uint32_t kSparseBlockKV, uint32_t kNumHeads, bool kIsFP4, bool kConvert = false>
 __aicore__ inline void sparse_mqa_logits_reduce_select(
-    __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
+    __ubuf__ float* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
     uint32_t issued_n, uint32_t num_queries,
     uint32_t mask0_lo, uint32_t mask0_hi, uint32_t mask1_lo, uint32_t mask1_hi,
     __ubuf__ uint32_t* data_src = nullptr, __ubuf__ uint32_t* data_dst = nullptr, __ubuf__ uint16_t* sf_dst = nullptr
 ) {
+    constexpr uint32_t kHeadPitch = aligned(kNumHeads, FRAC_MN);
     const auto reduce = [&](auto num_elems) __aicore__ {
         constexpr uint32_t kNumElems = decltype(num_elems)::value;
+        vf_sparse_mqa_logits_reduce_select<kSparseBlockKV, kNumElems, kNumHeads, 1, kConvert && kIsFP4, kConvert>(
+            score, weights, logits, mask0_lo, mask0_hi, 0, 0, data_src, data_dst, sf_dst);
         if (num_queries == 2)
-            vf_sparse_mqa_logits_reduce_select<kSparseBlockKV, kNumElems, kNumHeads, 2, kConvert && kIsFP4, kConvert>(
-                score, weights, logits, mask0_lo, mask0_hi, mask1_lo, mask1_hi, data_src, data_dst, sf_dst);
-        else
-            vf_sparse_mqa_logits_reduce_select<kSparseBlockKV, kNumElems, kNumHeads, 1, kConvert && kIsFP4, kConvert>(
-                score, weights, logits, mask0_lo, mask0_hi, 0, 0, data_src, data_dst, sf_dst);
+            vf_sparse_mqa_logits_reduce_select<kSparseBlockKV, kNumElems, kNumHeads, 1, false, false>(
+                score + kHeadPitch * kNumElems, weights + kHeadPitch, logits + kSplitKV,
+                mask1_lo, mask1_hi, 0, 0, nullptr, nullptr, nullptr);
     };
     constexpr uint32_t kNumVecElems = asc_get_vf_len() / sizeof(bfloat16_t);
     switch (issued_n / kNumVecElems) {
@@ -124,13 +125,13 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
     constexpr uint32_t kNumL0CStages = 2;
     constexpr uint32_t kNumLogitsStages = 3;
     constexpr uint32_t kNumWeightStages = kNumQueriesPerMMA;
-    constexpr ub_ptr<bfloat16_t> ub_score(kMMAHeads, kSplitKV, 0);
+    constexpr ub_ptr<float> ub_score(kMMAHeads, kSplitKV, 0);
     constexpr uint32_t kGatherStageBytes = kGatherRows * (kDataBytes + kSparseSFBytes) + (kGatherRows + 1) * kDataBytes;
     constexpr uint32_t kFixedUBBytes = (kNumWeightStages * kHeadPitch +
                                         kNumLogitsStages * kNumQueriesPerMMA * kSplitKV) * sizeof(bfloat16_t) + asc_get_vf_len();
-    // Reserve two scores, prefer double-buffered gather, then use spare UB for a third score.
-    constexpr uint32_t kNumGatherStages = ub_score.offset(2) + kFixedUBBytes + 2 * kGatherStageBytes <= kSparseUBBytes ? 2 : 1;
-    constexpr uint32_t kNumScoreStages = ub_score.offset(3) + kFixedUBBytes + kNumGatherStages * kGatherStageBytes <= kSparseUBBytes ? 3 : 2;
+    // Reserve FP32 score buffer(s) within kSparseUBBytes.
+    constexpr uint32_t kNumGatherStages = 1;
+    constexpr uint32_t kNumScoreStages = ub_score.offset(2) + kFixedUBBytes + kNumGatherStages * kGatherStageBytes <= kSparseUBBytes ? 2 : 1;
     constexpr uint32_t kGatherEventBase = kNumLogitsStages + 1;
     constexpr uint32_t kGatherNDEventBase = kNumWeightStages;
     static_assert(kGatherEventBase + kNumGatherStages <= 8);
@@ -225,7 +226,7 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
                     wait_intra_block(PIPE_FIX, mma_idx, score_stage_idx);
                     copy_l0c_to_ub(ub_score[score_stage_idx].as_mad_aligned(kMMAHeads, issued_n), l0c_tile,
                                    issued_m, issued_n, asc_dual_dst_mode::DUAL_DST_DISABLE, mma_idx,
-                                   infer_quant_mode<bfloat16_t, float>(), true, false,
+                                   infer_quant_mode<float, float>(), true, false,
                                    asc_unit_flag_mode::ENABLE_UPDATE);
                     set_intra_block(PIPE_FIX, mma_idx, score_stage_idx);
                     l0c_stage_idx = (l0c_stage_idx + 1) % kNumL0CStages;
