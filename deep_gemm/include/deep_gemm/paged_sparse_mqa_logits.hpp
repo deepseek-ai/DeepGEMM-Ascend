@@ -335,18 +335,18 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                 }
                 const uint32_t owner = pair_idx;
                 const uint32_t num_sub = query_mask == 3 ? 2u : 1u;
+                const uint32_t m = query_mask == 3 ? 2 * kHeadPitch : kHeadPitch;
+                const auto result = l0c[l0c_stage_idx].as_mad_aligned(m, issued_n);
+                const auto lhs = query_mask == 3 ? pair[pair_idx] : single[pair_idx * 2 + (query_mask == 2)];
+                mad(result, lhs, rhs, m, issued_n, kHeadDim, asc_unit_flag_mode::ENABLE_UPDATE, true);
                 for (uint32_t q_sub = 0; q_sub < num_sub; ++ q_sub) {
-                    const uint32_t local_q = (query_mask == 3) ? q_sub : (query_mask == 2 ? 1u : 0u);
                     const uint32_t score_stage_idx = owner_stages[pair_idx]++ % kNumScoreStages;
-                    const auto result = l0c[l0c_stage_idx].as_mad_aligned(kHeadPitch, issued_n);
-                    mad(result, single[pair_idx * 2 + local_q], rhs, kHeadPitch, issued_n, kHeadDim,
-                        asc_unit_flag_mode::ENABLE_UPDATE, true);
                     wait_intra_block(PIPE_FIX, owner, score_stage_idx);
-                    copy_l0c_to_ub(ub_score[score_stage_idx].as_mad_aligned(kHeadPitch, issued_n), result, kHeadPitch, issued_n,
+                    copy_l0c_to_ub(ub_score[score_stage_idx].as_mad_aligned(kHeadPitch, issued_n),
+                                   result.offset_nz_m(q_sub * kHeadPitch), kHeadPitch, issued_n,
                                    asc_dual_dst_mode::DUAL_DST_DISABLE, owner, asc_quant_mode::NoQuant,
                                    true, false, asc_unit_flag_mode::ENABLE_UPDATE);
                     set_intra_block(PIPE_FIX, owner, score_stage_idx);
-                    l0c_stage_idx ^= 1;
                 }
                 if (release_kv) {
                     l0b_stage_idx = (l0b_stage_idx + 1) % kNumL0BStages;
@@ -355,6 +355,7 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                         asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(2 + kv_stage_idx));
                     kv_stage_idx = (kv_stage_idx + 1) % kNumKVStages;
                 }
+                l0c_stage_idx ^= 1;
             }
         }
         if constexpr (!kFirst)
