@@ -135,6 +135,56 @@ def generate_ks_ke(seq_len: int, seq_len_kv: int, mode: Mode) -> tuple[torch.Ten
     return ks, ke, int((ke - ks).max().item())
 
 
+def test_mqa_logits_fp32_accumulation(use_fp4: bool) -> None:
+    # All operands are exactly representable in both MX formats. Every key gives
+    # scores [256, 257, 1, 256] on the first four heads. BF16 rounds 257 to 256.
+    num_q, num_heads, dim, num_kv = 4, 32, 128, 512
+    page_size, block_size = 64, 16
+    q = torch.zeros((num_q, num_heads, dim), device='npu', dtype=torch.bfloat16)
+    q[:, :2, :16] = 4
+    q[:, 1:3, 16] = 1
+    q[:, 3, :16] = 4
+    kv = torch.ones((num_kv, dim), device='npu', dtype=torch.bfloat16)
+    kv[:, :16] = 4
+    weights = torch.zeros((num_q, num_heads), device='npu', dtype=torch.bfloat16)
+    # Even rows isolate score truncation (-256 + 257). Odd rows isolate
+    # accumulator rounding (256 + 1 - 256). Scale the second pair to check routing.
+    weights[:, :4] = torch.tensor([[-1, 1, 0, 0], [1, 0, 1, -1],
+                                   [-2, 2, 0, 0], [2, 0, 2, -2]], device='npu', dtype=weights.dtype)
+    q, q_sf, _ = quantize_mqa_tensor(q, use_fp4)
+    kv, kv_sf, _ = quantize_mqa_tensor(kv, use_fp4)
+    kv, kv_sf = [empty_kv_cache(t.shape, dtype=t.dtype).copy_(t) for t in (kv, kv_sf)]
+    expected = torch.tensor([1, 1, 2, 2], device='npu', dtype=weights.dtype)[:, None].expand(num_q, num_kv)
+
+    def check(name, logits):
+        torch.testing.assert_close(logits, expected, rtol=0, atol=0,
+                                   msg=lambda msg: f'{name}, {use_fp4=}\n{msg}')
+
+    starts, ends, _ = generate_ks_ke(num_q, num_kv, Mode.FullRange)
+    check('dense', deep_gemm.fp8_fp4_mqa_logits((q, q_sf), (kv, kv_sf), weights, starts, ends, num_kv))
+    blocks = torch.arange(num_kv // block_size, device='npu', dtype=torch.int32).repeat(num_q, 1)
+    meta = deep_gemm.get_sparse_mqa_logits_metadata(starts, ends, num_kv, blocks, q.dtype, block_size)
+    check('sparse', deep_gemm.fp8_fp4_sparse_mqa_logits(
+        (q, q_sf), (kv, kv_sf), weights, meta, blocks.size(1), block_size))
+
+    # The raw paged layout stores all data bytes before scale bytes within each page.
+    pages = num_kv // page_size
+    packed = torch.cat([t.view(torch.uint8).view(pages, -1) for t in (kv, kv_sf)], dim=1)
+    cache = empty_kv_cache(packed.shape).copy_(packed).view(pages, page_size, 1, -1)
+    table = torch.arange(pages, device='npu', dtype=torch.int32).repeat(num_q, 1)
+    indices = torch.arange(num_q, device='npu', dtype=torch.int32)
+    paged_q = (q.unsqueeze(1), q_sf.unsqueeze(1))
+    lens = ends.view(-1, 1)
+    meta = deep_gemm.get_paged_mqa_logits_metadata(lens, num_heads, indices)
+    check('paged', deep_gemm.fp8_fp4_paged_mqa_logits(
+        paged_q, cache, weights, lens, table, meta, num_kv, indices, False))
+    meta = deep_gemm.get_paged_sparse_mqa_logits_metadata(
+        ends, table, indices, page_size, blocks, q.dtype, block_size)
+    for phase in ('first', 'reuse'):
+        check(f'paged sparse {phase}', deep_gemm.fp8_fp4_paged_sparse_mqa_logits(
+            paged_q, cache, weights, meta, blocks.size(1), block_size))
+
+
 def run_mqa_logits_case(seq_len: int, seq_len_kv: int, num_heads: int, head_dim: int,
                         skip_prof: bool, use_fp4: bool = False,
                         mode: Mode = Mode.FullRange, collect: list = None) -> None:
@@ -1232,7 +1282,7 @@ if __name__ == '__main__':
     parser = ArgumentParser()
     parser.add_argument(
         'select', nargs='*',
-        choices=('all', 'prefill', 'paged', 'sparse', 'paged_sparse', 'sparse_layout',
+        choices=('all', 'precision', 'prefill', 'paged', 'sparse', 'paged_sparse', 'sparse_layout',
                  'sparse_cuda', 'paged_sparse_cuda', 'sparse_boundary', 'sparse_requests',
                  'boundary', 'paged_boundary', 'paged_sparse_boundary',
                  ),
@@ -1267,7 +1317,10 @@ if __name__ == '__main__':
 
     selected = set(args.select or ('all',))
     if 'all' in selected:
-        selected = {'prefill', 'paged', 'boundary', 'paged_boundary', 'sparse_boundary', 'paged_sparse_boundary'}
+        selected = {'precision', 'prefill', 'paged', 'boundary', 'paged_boundary', 'sparse_boundary', 'paged_sparse_boundary'}
+    if 'precision' in selected:
+        for use_fp4 in args.formats:
+            test_mqa_logits_fp32_accumulation(use_fp4)
     if 'prefill' in selected:
         case_specs = args.mode if args.mode is not None else DEFAULT_MODES
         test_mqa_logits(case_specs, args.skip_prof, use_fp4=args.formats,
