@@ -67,91 +67,97 @@ __simd_callee__ inline void vf_mqa_logits_store_bf16(
     asc_storealign(dst, src, asc_create_mask_b16(PAT_ALL));
 }
 
-template <uint32_t kPageSize, uint32_t kNumElems, uint32_t kNumHeads, uint32_t SPLIT_KV, uint32_t kNumQueries>
+template <uint32_t kPageSize, uint32_t kNumElems, uint32_t kNumHeads, uint32_t SPLIT_KV, uint32_t kNumQueries, bool kApplyRelu = false>
 __simd_vf__ inline void vf_mqa_logits_reduce(
-    __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights,
+    __ubuf__ float* score, __ubuf__ bfloat16_t* weights,
     __ubuf__ bfloat16_t* line,
     uint32_t q_token_idx, uint32_t q_idx,
     uint32_t reversed_pairs
 ) {
     constexpr uint32_t kNumElemsPerVecReg = asc_get_vf_len() / sizeof(bfloat16_t);
+    constexpr uint32_t kNumFP32PerVecReg = asc_get_vf_len() / sizeof(float);
     constexpr uint32_t kNumVecRegs = kNumElems / kNumElemsPerVecReg;
     static_assert(kNumElems % kNumElemsPerVecReg == 0 and kNumVecRegs >= 1 and kNumVecRegs <= 4);
-    static_assert((kNumQueries == 1 or kNumQueries == 2) and (SPLIT_KV == 256 or SPLIT_KV == 512));
-    vector_bool mask = asc_create_mask_b16(PAT_ALL);
-    vector_bfloat16_t sum[kNumVecRegs][kNumQueries];
+    static_assert(kNumQueries == 1 and (SPLIT_KV == 256 or SPLIT_KV == 512));
+    const vector_bool mask_b16 = asc_create_mask_b16(PAT_ALL);
+    const vector_bool mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_float sum_lo[kNumVecRegs];
+    vector_float sum_hi[kNumVecRegs];
     #pragma unroll
     for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
-        #pragma unroll
-        for (uint32_t query_idx = 0; query_idx < kNumQueries; ++ query_idx)
-            asc_duplicate_scalar(sum[vec_idx][query_idx], static_cast<bfloat16_t>(0), mask);
+        asc_duplicate_scalar(sum_lo[vec_idx], 0.0f, mask_b32);
+        asc_duplicate_scalar(sum_hi[vec_idx], 0.0f, mask_b32);
     }
 
     const uint32_t qh0 = q_token_idx * kNumHeads;
-    const uint32_t qh1 = qh0 + kNumHeads;
     auto weight_ptr_0 = weights + q_idx * aligned(kNumHeads, kLogitsAlignElems);
-    auto weight_ptr_1 = weight_ptr_0 + aligned(kNumHeads, kLogitsAlignElems);
     auto score_ptr_0 = score + qh0 * kNumElems;
-    auto score_ptr_1 = score + qh1 * kNumElems;
     #pragma unroll 2
     for (uint32_t h = 0; h < kNumHeads; ++ h) {
-        vector_bfloat16_t w0, w1;
-        asc_loadalign_brc_postupdate(w0, weight_ptr_0, 1);
-        if constexpr (kNumQueries == 2)
-            asc_loadalign_brc_postupdate(w1, weight_ptr_1, 1);
-        #pragma unroll
-        for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
-            vector_bfloat16_t score_0, score_1;
-            asc_loadalign_postupdate(score_0, score_ptr_0, kNumElemsPerVecReg);
-            asc_mula(sum[vec_idx][0], score_0, w0, mask);
-            if constexpr (kNumQueries == 2) {
-                asc_loadalign_postupdate(score_1, score_ptr_1, kNumElemsPerVecReg);
-                asc_mula(sum[vec_idx][1], score_1, w1, mask);
+        vector_bfloat16_t w0_bf16;
+        vector_float w0;
+        asc_loadalign_brc_postupdate(w0_bf16, weight_ptr_0, 1);
+        asc_bfloat162float(w0, w0_bf16, mask_b16);
+        if constexpr (kNumVecRegs % 2 == 0) {
+            #pragma unroll
+            for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; vec_idx += 2) {
+                vector_float s0_lo, s0_hi, s1_lo, s1_hi;
+                asc_loadalign_postupdate(s0_lo, score_ptr_0, kNumFP32PerVecReg);
+                asc_loadalign_postupdate(s0_hi, score_ptr_0, kNumFP32PerVecReg);
+                asc_loadalign_postupdate(s1_lo, score_ptr_0, kNumFP32PerVecReg);
+                asc_loadalign_postupdate(s1_hi, score_ptr_0, kNumFP32PerVecReg);
+                if constexpr (kApplyRelu) {
+                    asc_relu(s0_lo, s0_lo, mask_b32);
+                    asc_relu(s0_hi, s0_hi, mask_b32);
+                    asc_relu(s1_lo, s1_lo, mask_b32);
+                    asc_relu(s1_hi, s1_hi, mask_b32);
+                }
+                asc_mula(sum_lo[vec_idx], s0_lo, w0, mask_b32);
+                asc_mula(sum_hi[vec_idx], s0_hi, w0, mask_b32);
+                asc_mula(sum_lo[vec_idx + 1], s1_lo, w0, mask_b32);
+                asc_mula(sum_hi[vec_idx + 1], s1_hi, w0, mask_b32);
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
+                vector_float s_lo, s_hi;
+                asc_loadalign_postupdate(s_lo, score_ptr_0, kNumFP32PerVecReg);
+                asc_loadalign_postupdate(s_hi, score_ptr_0, kNumFP32PerVecReg);
+                if constexpr (kApplyRelu) {
+                    asc_relu(s_lo, s_lo, mask_b32);
+                    asc_relu(s_hi, s_hi, mask_b32);
+                }
+                asc_mula(sum_lo[vec_idx], s_lo, w0, mask_b32);
+                asc_mula(sum_hi[vec_idx], s_hi, w0, mask_b32);
             }
         }
     }
 
     #pragma unroll
     for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
-        if constexpr (kPageSize == 64 and kNumQueries == 2) {
-            vector_bfloat16_t low, high, swapped0, swapped1;
-            asc_intlv(low, high, sum[vec_idx][0], sum[vec_idx][1]);
-            asc_deintlv(swapped0, swapped1, high, low);
-            uint32_t num_swap_elems = ((reversed_pairs >> vec_idx) & 1u) * kNumElemsPerVecReg;
-            const auto swap_mask = asc_update_mask_b16(num_swap_elems);
-            asc_select(sum[vec_idx][0], swapped0, sum[vec_idx][0], swap_mask);
-            asc_select(sum[vec_idx][1], swapped1, sum[vec_idx][1], swap_mask);
-            asc_storealign(line + vec_idx * kNumElemsPerVecReg, sum[vec_idx][0], mask);
-            asc_storealign(line + SPLIT_KV + vec_idx * kNumElemsPerVecReg, sum[vec_idx][1], mask);
-        } else {
-            #pragma unroll
-            for (uint32_t query_idx = 0; query_idx < kNumQueries; ++ query_idx)
-                vf_mqa_logits_store_bf16<kPageSize>(
-                    line + query_idx * SPLIT_KV, sum[vec_idx][query_idx], reversed_pairs, vec_idx);
-        }
+        vector_float even_f, odd_f;
+        asc_deintlv(even_f, odd_f, sum_lo[vec_idx], sum_hi[vec_idx]);
+        vector_uint16_t res_lo, res_hi;
+        vector_bfloat16_t out_bf16;
+        asc_float2bfloat16_rn_sat(reinterpret_cast<vector_bfloat16_t&>(res_lo), even_f, mask_b16);
+        asc_float2bfloat16_rn_sat_v2(reinterpret_cast<vector_bfloat16_t&>(res_hi), odd_f, mask_b16);
+        asc_or(reinterpret_cast<vector_uint16_t&>(out_bf16), res_lo, res_hi, mask_b16);
+        vf_mqa_logits_store_bf16<kPageSize>(line, out_bf16, reversed_pairs, vec_idx);
     }
 }
 
-template <uint32_t kPageSize, uint32_t kNumQTokensPerTile, uint32_t kNumHeads, uint32_t SPLIT_KV>
+template <uint32_t kPageSize, uint32_t kNumQTokensPerTile, uint32_t kNumHeads, uint32_t SPLIT_KV, bool kApplyRelu = false>
 __aicore__ inline uint32_t mqa_logits_reduce_queries(
-    __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weight,
+    __ubuf__ float* score, __ubuf__ bfloat16_t* weight,
     __ubuf__ bfloat16_t* line,
     uint32_t q_token_idx,
     uint32_t num_q_tokens_in_tile, uint32_t issued_n,
     uint32_t reversed_pairs
 ) {
-    uint32_t num_reduced_queries = 1;
+    (void)num_q_tokens_in_tile;
     const auto reduce = [&](auto num_elems) __aicore__ {
         constexpr uint32_t kNumElems = decltype(num_elems)::value;
-        if constexpr (kNumQTokensPerTile >= 2) {
-            if (q_token_idx + 1 < kNumQTokensPerTile and q_token_idx + 1 < num_q_tokens_in_tile) {
-                vf_mqa_logits_reduce<kPageSize, kNumElems, kNumHeads, SPLIT_KV, 2>(
-                    score, weight, line, q_token_idx, q_token_idx, reversed_pairs);
-                num_reduced_queries = 2;
-                return;
-            }
-        }
-        vf_mqa_logits_reduce<kPageSize, kNumElems, kNumHeads, SPLIT_KV, 1>(
+        vf_mqa_logits_reduce<kPageSize, kNumElems, kNumHeads, SPLIT_KV, 1, kApplyRelu>(
             score, weight, line, q_token_idx, q_token_idx, reversed_pairs);
     };
     constexpr uint32_t kNumElemsPerVecReg = asc_get_vf_len() / sizeof(bfloat16_t);
@@ -162,7 +168,7 @@ __aicore__ inline uint32_t mqa_logits_reduce_queries(
         case 4: reduce(std::integral_constant<uint32_t, 4 * kNumElemsPerVecReg>{}); break;
         default: ascendc_assert(false, "Unsupported issued_n for MQA logits reduction");
     }
-    return num_reduced_queries;
+    return 1u;
 }
 
 template <
@@ -199,7 +205,12 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr uint32_t kNumQTokensPerBlock = kNumQHTilesPerBlock * MAD_M / kNumHeads;
 
     // One score tile covers MAD_M query/head rows.
+    // When MAD_M splits evenly along M on a FRAC_MN boundary into two query halves, use
+    // DUAL_DST_SPLIT_M so each AIV buffers half the FP32 rows and preserves 3-stage pipelining.
     constexpr uint32_t kNumQTokensPerTile = MAD_M / kNumHeads;
+    constexpr bool kSplitDualM = (kNumQTokensPerTile % 2 == 0) and (MAD_M % (2 * FRAC_MN) == 0);
+    constexpr uint32_t kAIVQTokensPerTile = kSplitDualM ? kNumQTokensPerTile / 2 : kNumQTokensPerTile;
+    constexpr uint32_t kAccumRows = kSplitDualM ? MAD_M / 2 : MAD_M_PADDED;
     constexpr uint32_t kSFPairs = kHeadDim / MX_SF_DIVISOR;
     static_assert(kNumCDStages == 2 or kNumCDStages == 4, "MQA logits currently supports 2 or 4 CD stages");
     static_assert(MAD_M % kNumHeads == 0, "MAD_M must contain full query/head groups");
@@ -229,26 +240,31 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr l0c_ptr<float> l0c(MAD_M_PADDED, SPLIT_KV);
 
     constexpr uint32_t kNumWeightStages = 2;
+    constexpr uint32_t kNumLogitsStages = 2;
     constexpr uint32_t kUBBudgetBytes = 248 * 1024;
     constexpr uint32_t kWeightStride = aligned(kNumHeads, kLogitsAlignElems);
     constexpr uint32_t kNumSFUBStages = kNumKVStages / 2;
     constexpr uint32_t kSFUBRows = kIsPaged and !kUseAscendKVLayout ? SPLIT_KV : 0;
     constexpr uint32_t kSharedUBBytes = kNumWeightStages * kNumQTokensPerBlock * kWeightStride * sizeof(bfloat16_t)
+        + (kSplitDualM ? kNumLogitsStages * kAIVQTokensPerTile * SPLIT_KV * sizeof(bfloat16_t) : 0)
         + kNumSFUBStages * kSFUBRows * kSFPairs * sizeof(int16_t) + asc_get_vf_len();
 
-    // Reserve one score and two logits buffers per stage.
-    constexpr uint32_t kScoreStageBytes = (MAD_M_PADDED + 2 * kNumQTokensPerTile) * SPLIT_KV * sizeof(bfloat16_t);
+    // Reserve FP32 score stages (and paired BF16 logits buffers in the single-owner fallback).
+    constexpr uint32_t kScoreStageBytes = kAccumRows * SPLIT_KV * sizeof(float)
+        + (kSplitDualM ? 0 : 2 * kNumQTokensPerTile * SPLIT_KV * sizeof(bfloat16_t));
     constexpr uint32_t kScoreCapacity = (kUBBudgetBytes - kSharedUBBytes) / kScoreStageBytes;
     constexpr uint32_t kNumScoreStages = kScoreCapacity < 3 ? kScoreCapacity : 3;
-    static_assert(kNumScoreStages >= 2);
-    constexpr ub_ptr<bfloat16_t> ub_accum(MAD_M_PADDED, SPLIT_KV, 0);
+    static_assert(kNumScoreStages >= 1);
+    constexpr uint32_t kNumLogitsBuffers = kSplitDualM ? kNumLogitsStages : 2 * kNumScoreStages;
+    constexpr ub_ptr<float> ub_accum(kAccumRows, SPLIT_KV, 0);
     constexpr ub_ptr<bfloat16_t> ub_weights(kNumQTokensPerBlock, kWeightStride, ub_accum.offset(kNumScoreStages));
-    constexpr ub_ptr<bfloat16_t> ub_logits(kNumQTokensPerTile, SPLIT_KV, ub_weights.offset(kNumWeightStages));
-    constexpr ub_ptr<bfloat16_t> ub_logits_head(1, asc_get_vf_len() / sizeof(bfloat16_t), ub_logits.offset(2 * kNumScoreStages));
+    constexpr ub_ptr<bfloat16_t> ub_logits(kAIVQTokensPerTile, SPLIT_KV, ub_weights.offset(kNumWeightStages));
+    constexpr ub_ptr<bfloat16_t> ub_logits_head(1, asc_get_vf_len() / sizeof(bfloat16_t), ub_logits.offset(kNumLogitsBuffers));
     constexpr ub_ptr<int16_t> ub_sf_kv(kSFUBRows, kSFPairs, ub_logits_head.offset(1));
 
-    // Reserve flags 0/1 for scores/exit.
-    constexpr uint32_t kSFIntraFlagBase = 3;
+    // Reserve flags 0..(kNumScoreStages-1) for scores and kExitIntraFlag for exit join.
+    constexpr uint32_t kExitIntraFlag = kSplitDualM ? kNumScoreStages : 1;
+    constexpr uint32_t kSFIntraFlagBase = kSplitDualM ? kExitIntraFlag + 1 : 3;
     static_assert(l1_sf_kv.offset(kIsPaged and kUseAscendKVLayout ? 0 : kNumKVStages) <= L1SizeBytes, "L1 overflow");
     static_assert(l0a.offset(kNumQHTilesPerBlock) <= L0ASizeBytes, "L0A overflow");
     static_assert(l0b.offset(kNumL0BStages) <= L0BSizeBytes, "L0B overflow");
@@ -422,18 +438,59 @@ __aicore__ inline void mqa_logits_core_impl(
                         continue;
 
                     const uint32_t num_m_rows = min(MAD_M, num_qh_rows_in_block - qh_base);
-                    const auto l0c_tile = l0c[cd_stage_idx].as_mad_aligned(num_m_rows, issued_n);
-                    const uint32_t accum_owner = ((num_active_tiles + kNumScoreStages - 1u) / kNumScoreStages) & 1u;
-                    const uint32_t accum_stage_idx = num_active_tiles ? (num_active_tiles - 1u) % kNumScoreStages : 0;
-                    mad(l0c_tile, l0a[(l0a_tile_base + qh_tile_idx) % kNumQHTilesPerBlock],
-                        l0b_tile, num_m_rows, issued_n, kHeadDim, asc_unit_flag_mode::ENABLE_UPDATE, true);
-                    if (!accum_stage_idx)
-                        wait_intra_block(PIPE_FIX, accum_owner, 0);
-                    const auto accum_tile = ub_accum[accum_stage_idx].as_mad_aligned(num_m_rows, issued_n);
-                    copy_l0c_to_ub(accum_tile, l0c_tile, num_m_rows, issued_n, asc_dual_dst_mode::DUAL_DST_DISABLE,
-                                   accum_owner, infer_quant_mode<bfloat16_t, float>(), true, false,
-                                   asc_unit_flag_mode::ENABLE_UPDATE);
-                    set_intra_block(PIPE_FIX, accum_owner, 0);
+                    if constexpr (kSplitDualM) {
+                        const uint32_t score_stage_idx = num_active_tiles % kNumScoreStages;
+                        const auto l0c_tile = l0c[cd_stage_idx].as_mad_aligned(num_m_rows, issued_n);
+                        mad(l0c_tile, l0a[(l0a_tile_base + qh_tile_idx) % kNumQHTilesPerBlock],
+                            l0b_tile, num_m_rows, issued_n, kHeadDim, asc_unit_flag_mode::ENABLE_UPDATE, true);
+                        // Full tiles use DUAL_DST_SPLIT_M to write both AIVs concurrently (2x FixPipe->UB
+                        // bandwidth). Partial tiles that straddle both AIVs split via offset_nz_m so L0A/L0C
+                        // M-strides stay exact. Hardware DUAL_DST_SPLIT_M requires plain Nz2ND (relu=false),
+                        // so AIV uniformly applies asc_relu in FP32.
+                        if (num_m_rows == MAD_M) {
+                            wait_intra_block(PIPE_FIX, 0, score_stage_idx);
+                            wait_intra_block(PIPE_FIX, 1, score_stage_idx);
+                            copy_l0c_to_ub(ub_accum[score_stage_idx].as_mad_aligned(kAccumRows, issued_n),
+                                           l0c_tile, MAD_M, issued_n,
+                                           asc_dual_dst_mode::DUAL_DST_SPLIT_M,
+                                           0, infer_quant_mode<float, float>(), false, false,
+                                           asc_unit_flag_mode::ENABLE_UPDATE);
+                            set_intra_block(PIPE_FIX, 0, score_stage_idx);
+                            set_intra_block(PIPE_FIX, 1, score_stage_idx);
+                        } else {
+                            const uint32_t aiv0_rows = min(kAccumRows, num_m_rows);
+                            const uint32_t aiv1_rows = num_m_rows > kAccumRows ? num_m_rows - kAccumRows : 0;
+                            wait_intra_block(PIPE_FIX, 0, score_stage_idx);
+                            copy_l0c_to_ub(ub_accum[score_stage_idx].as_mad_aligned(aiv0_rows, issued_n),
+                                           l0c_tile, aiv0_rows, issued_n,
+                                           asc_dual_dst_mode::DUAL_DST_DISABLE,
+                                           0, infer_quant_mode<float, float>(), false, false,
+                                           asc_unit_flag_mode::ENABLE_UPDATE);
+                            set_intra_block(PIPE_FIX, 0, score_stage_idx);
+                            if (aiv1_rows) {
+                                wait_intra_block(PIPE_FIX, 1, score_stage_idx);
+                                copy_l0c_to_ub(ub_accum[score_stage_idx].as_mad_aligned(aiv1_rows, issued_n),
+                                               l0c_tile.offset_nz_m(kAccumRows), aiv1_rows, issued_n,
+                                               asc_dual_dst_mode::DUAL_DST_DISABLE,
+                                               1, infer_quant_mode<float, float>(), false, false,
+                                               asc_unit_flag_mode::ENABLE_UPDATE);
+                                set_intra_block(PIPE_FIX, 1, score_stage_idx);
+                            }
+                        }
+                    } else {
+                        const auto l0c_tile = l0c[cd_stage_idx].as_mad_aligned(num_m_rows, issued_n);
+                        const uint32_t accum_owner = ((num_active_tiles + kNumScoreStages - 1u) / kNumScoreStages) & 1u;
+                        const uint32_t accum_stage_idx = num_active_tiles ? (num_active_tiles - 1u) % kNumScoreStages : 0;
+                        mad(l0c_tile, l0a[(l0a_tile_base + qh_tile_idx) % kNumQHTilesPerBlock],
+                            l0b_tile, num_m_rows, issued_n, kHeadDim, asc_unit_flag_mode::ENABLE_UPDATE, true);
+                        if (!accum_stage_idx)
+                            wait_intra_block(PIPE_FIX, accum_owner, 0);
+                        const auto accum_tile = ub_accum[accum_stage_idx].as_mad_aligned(num_m_rows, issued_n);
+                        copy_l0c_to_ub(accum_tile, l0c_tile, num_m_rows, issued_n, asc_dual_dst_mode::DUAL_DST_DISABLE,
+                                       accum_owner, infer_quant_mode<float, float>(), true, false,
+                                       asc_unit_flag_mode::ENABLE_UPDATE);
+                        set_intra_block(PIPE_FIX, accum_owner, 0);
+                    }
                     ++ num_active_tiles;
                     cd_stage_idx = (cd_stage_idx + 1) % kNumCDStages;
                 }
@@ -453,12 +510,18 @@ __aicore__ inline void mqa_logits_core_impl(
             asc_sync_wait(PIPE_M, PIPE_MTE1, event_t(i));
         for (uint32_t i = 0; i < kNumQStages + kNumKVStages; ++ i)
             asc_sync_wait(PIPE_MTE1, PIPE_MTE2, event_t(i));
+        if constexpr (kSplitDualM) {
+            for (uint32_t owner = 0; owner < 2; ++ owner)
+                for (uint32_t s = 0; s < kNumScoreStages; ++ s)
+                    wait_intra_block(PIPE_FIX, owner, s);
+        } else {
+            for (uint32_t owner = 0; owner < 2; ++ owner)
+                wait_intra_block(PIPE_FIX, owner, 0);
+        }
         for (uint32_t owner = 0; owner < 2; ++ owner)
-            wait_intra_block(PIPE_FIX, owner, 0);
+            set_intra_block(PIPE_FIX, owner, kExitIntraFlag);
         for (uint32_t owner = 0; owner < 2; ++ owner)
-            set_intra_block(PIPE_FIX, owner, 1);
-        for (uint32_t owner = 0; owner < 2; ++ owner)
-            wait_intra_block(PIPE_FIX, owner, 1);
+            wait_intra_block(PIPE_FIX, owner, kExitIntraFlag);
     } else {
         const uint32_t sub_id = asc_get_sub_block_id();
         constexpr uint32_t kSFLoadEventIdx = kNumWeightStages;
@@ -552,6 +615,161 @@ __aicore__ inline void mqa_logits_core_impl(
         }
 
         auto scratch = ub_logits_head.ptr();
+        const auto store_logit_row = [&](__gm__ bfloat16_t* dst, __ubuf__ bfloat16_t* src,
+                                         uint32_t src_offset, uint32_t num_elems, event_t stage_ev) __aicore__ {
+            const uint32_t num_prefix_elems = min(
+                num_elems, (kLogitsAlignElems - (src_offset & (kLogitsAlignElems - 1))) & (kLogitsAlignElems - 1));
+            if (num_prefix_elems) {
+                asc_sync_notify(PIPE_MTE3, PIPE_V, stage_ev);
+                asc_sync_wait(PIPE_MTE3, PIPE_V, stage_ev);
+                vf_mqa_logits_stage_head(scratch, src);
+                asc_sync_notify(PIPE_V, PIPE_MTE3, stage_ev);
+                asc_sync_wait(PIPE_V, PIPE_MTE3, stage_ev);
+                asc_copy_ub2gm_align(dst, scratch, 1, num_prefix_elems * sizeof(bfloat16_t),
+                                     asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+                                     num_prefix_elems * sizeof(bfloat16_t), num_prefix_elems * sizeof(bfloat16_t));
+            }
+            if (num_prefix_elems < num_elems) {
+                const uint32_t num_bytes = (num_elems - num_prefix_elems) * sizeof(bfloat16_t);
+                asc_copy_ub2gm_align(dst + num_prefix_elems, src + num_prefix_elems, 1, num_bytes,
+                                     asc_store_l2_cache_mode::NOTALLOC_CLEAN, num_bytes, num_bytes);
+            }
+        };
+        const auto drain_sf_and_join = [&](event_t join_ev) __aicore__ {
+            if constexpr (kIsPaged and !kUseAscendKVLayout) {
+                for (uint32_t i = 0; i < kNumKVStages; ++ i)
+                    if (sub_id == ((i ^ 1u) & 1u))
+                        wait_intra_block(PIPE_MTE3, sub_id, kSFIntraFlagBase + i);
+                for (uint32_t i = 0; i < kNumSFUBStages; ++ i)
+                    asc_sync_wait(PIPE_MTE3, PIPE_MTE2, event_t(kSFLoadEventIdx + i));
+            }
+            wait_intra_block(PIPE_V, sub_id, kExitIntraFlag);
+            asc_sync_notify(PIPE_V, PIPE_MTE3, join_ev);
+            asc_sync_wait(PIPE_V, PIPE_MTE3, join_ev);
+            set_intra_block(PIPE_MTE3, sub_id, kExitIntraFlag);
+            asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
+            asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
+        };
+
+        if constexpr (kSplitDualM) {
+            set_intra_blocks<PIPE_V, kNumScoreStages>(sub_id);
+            set_flags<PIPE_MTE3, PIPE_V, kNumLogitsStages>();
+            set_flags<PIPE_V, PIPE_MTE2, kNumWeightStages>();
+            uint32_t num_active_tiles = 0, logits_stage_idx = 0, weight_stage_idx = 0;
+            while (true) {
+                if constexpr (kIsPaged and !kUseAscendKVLayout) {
+                    const auto& desc = q_block_infos[kv_stage_idx];
+                    if (desc.num_splits == 0)
+                        break;
+                    scheduler.request = desc.request;
+                    q_block_idx = desc.q_block_idx;
+                    kv_token_base = desc.kv_token_base;
+                    num_kv_splits = desc.num_splits;
+                } else if (!scheduler.next_q_block(q_block_idx, kv_token_base, num_kv_splits)) {
+                    break;
+                }
+
+                const uint32_t q_base = scheduler.get_q_base(q_block_idx);
+                const uint32_t num_q_tokens = scheduler.get_num_q_tokens_in_block(q_block_idx);
+                const uint32_t num_tiles = ceil_div(num_q_tokens * kNumHeads, MAD_M);
+
+                // Load Q-block weights once into UB and reuse across all KV splits.
+                const uint32_t cur_w_stage = weight_stage_idx;
+                asc_sync_wait(PIPE_V, PIPE_MTE2, event_t(cur_w_stage));
+                asc_copy_gm2ub_align(ub_weights[cur_w_stage].ptr(), weights.index(q_base, 0).ptr(), num_q_tokens,
+                                     kNumHeads * sizeof(bfloat16_t), 0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                     weights.stride_outer * sizeof(bfloat16_t), kWeightStride * sizeof(bfloat16_t));
+                asc_sync_notify(PIPE_MTE2, PIPE_V, event_t(cur_w_stage));
+                asc_sync_wait(PIPE_MTE2, PIPE_V, event_t(cur_w_stage));
+
+                for (uint32_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++ kv_split_idx) {
+                    if constexpr (kIsPaged and !kUseAscendKVLayout)
+                        prefetch_sf_kv(kv_stage_idx);
+                    const uint32_t kv_idx = scheduler.get_kv_token_offset(kv_token_base, kv_split_idx);
+                    const uint32_t actual_kv = scheduler.get_num_kv_block_tokens(kv_token_base, kv_split_idx);
+                    const uint32_t issued_n = aligned(actual_kv, kNumVecElems);
+                    uint32_t reversed_pairs = 0;
+                    if constexpr (kIsPaged) {
+                        const uint32_t num_pages = ceil_div(actual_kv, kPageSize);
+                        for (uint32_t compact_page = 0; compact_page + 1 < num_pages; compact_page += 2)
+                            reversed_pairs |= static_cast<uint32_t>(scheduler.get_physical_page(kv_token_base, kv_split_idx, compact_page) >
+                                scheduler.get_physical_page(kv_token_base, kv_split_idx, compact_page + 1)) << (compact_page / 2);
+                    }
+
+                    for (uint32_t tile_idx = 0; tile_idx < num_tiles; ++ tile_idx) {
+                        const uint32_t tile_q_begin = tile_idx * kNumQTokensPerTile;
+                        const uint32_t tile_num_q = min(kNumQTokensPerTile, num_q_tokens - tile_q_begin);
+                        bool active = false;
+                        for (uint32_t q_local = 0; q_local < tile_num_q; ++ q_local)
+                            active |= kv_idx < scheduler.get_kv_token_end(q_base + tile_q_begin + q_local)
+                                and scheduler.get_kv_token_begin(q_base + tile_q_begin + q_local) < kv_idx + actual_kv;
+                        if (!active)
+                            continue;
+
+                        const uint32_t score_stage_idx = num_active_tiles % kNumScoreStages;
+                        ++ num_active_tiles;
+
+                        const uint32_t aiv_q_offset = sub_id * kAIVQTokensPerTile;
+                        if (tile_num_q <= aiv_q_offset)
+                            continue;
+                        const uint32_t aiv_num_q = min(kAIVQTokensPerTile, tile_num_q - aiv_q_offset);
+
+                        bool any_output = false;
+                        uint32_t store_begin[kAIVQTokensPerTile], store_num[kAIVQTokensPerTile];
+                        for (uint32_t q_local = 0; q_local < aiv_num_q; ++ q_local) {
+                            const uint32_t q_idx = q_base + tile_q_begin + aiv_q_offset + q_local;
+                            const uint32_t begin = max(kv_idx, scheduler.get_kv_token_begin(q_idx));
+                            const uint32_t end = min(kv_idx + actual_kv, scheduler.get_kv_token_end(q_idx));
+                            store_begin[q_local] = begin;
+                            store_num[q_local] = end > begin ? end - begin : 0;
+                            any_output |= store_num[q_local] > 0;
+                        }
+
+                        wait_intra_block(PIPE_V, sub_id, score_stage_idx);
+                        if (any_output) {
+                            asc_sync_wait(PIPE_MTE3, PIPE_V, event_t(logits_stage_idx));
+                            auto lines = ub_logits[logits_stage_idx].ptr();
+                            auto weight = ub_weights[cur_w_stage].ptr() + (tile_q_begin + aiv_q_offset) * kWeightStride;
+                            for (uint32_t q_local = 0; q_local < aiv_num_q; ++ q_local)
+                                if (store_num[q_local])
+                                    mqa_logits_reduce_queries<kPageSize, kAIVQTokensPerTile, kNumHeads, SPLIT_KV, true>(
+                                        ub_accum[score_stage_idx].ptr(), weight, lines + q_local * SPLIT_KV,
+                                        q_local, aiv_num_q, issued_n, reversed_pairs);
+                        }
+                        set_intra_block(PIPE_V, sub_id, score_stage_idx);
+
+                        if (any_output) {
+                            asc_sync_notify(PIPE_V, PIPE_MTE3, event_t(logits_stage_idx));
+                            asc_sync_wait(PIPE_V, PIPE_MTE3, event_t(logits_stage_idx));
+                            auto lines = ub_logits[logits_stage_idx].ptr();
+                            for (uint32_t q_local = 0; q_local < aiv_num_q; ++ q_local) {
+                                if (!store_num[q_local])
+                                    continue;
+                                const uint32_t q_idx = q_base + tile_q_begin + aiv_q_offset + q_local;
+                                const uint32_t src_offset = store_begin[q_local] - kv_idx;
+                                store_logit_row(logits.index(q_idx, store_begin[q_local] - scheduler.get_kv_token_begin(q_idx)).ptr(),
+                                                lines + q_local * SPLIT_KV + src_offset, src_offset, store_num[q_local], EVENT_ID2);
+                            }
+                            asc_sync_notify(PIPE_MTE3, PIPE_V, event_t(logits_stage_idx));
+                            logits_stage_idx = (logits_stage_idx + 1) % kNumLogitsStages;
+                        }
+                    }
+
+                    if constexpr (kIsPaged and !kUseAscendKVLayout)
+                        publish_sf_kv(kv_stage_idx);
+                    kv_stage_idx = (kv_stage_idx + 1) % kNumKVStages;
+                }
+
+                asc_sync_notify(PIPE_V, PIPE_MTE2, event_t(cur_w_stage));
+                weight_stage_idx = (weight_stage_idx + 1) % kNumWeightStages;
+            }
+
+            wait_flags<PIPE_MTE3, PIPE_V, kNumLogitsStages>();
+            wait_flags<PIPE_V, PIPE_MTE2, kNumWeightStages>();
+            drain_sf_and_join(EVENT_ID3);
+            return;
+        }
+
         struct LogitsStore {
             __gm__ bfloat16_t* dst;
             uint32_t src_offset, num_elems;
@@ -562,26 +780,9 @@ __aicore__ inline void mqa_logits_core_impl(
             auto pending_logits = ub_logits[pending_batch_idx * kNumScoreStages].ptr();
             for (uint32_t store_idx = 0; store_idx < num_pending_logits_stores; ++ store_idx) {
                 const auto store = pending_logits_stores[store_idx];
-                if (!store.num_elems)
-                    continue;
-                auto src = pending_logits + store_idx * SPLIT_KV + store.src_offset;
-                const uint32_t num_prefix_elems = min(
-                    store.num_elems, (kLogitsAlignElems - (store.src_offset & (kLogitsAlignElems - 1))) & (kLogitsAlignElems - 1));
-                if (num_prefix_elems) {
-                    asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID1);
-                    asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID1);
-                    vf_mqa_logits_stage_head(scratch, src);
-                    asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID1);
-                    asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID1);
-                    asc_copy_ub2gm_align(store.dst, scratch, 1, num_prefix_elems * sizeof(bfloat16_t),
-                                         asc_store_l2_cache_mode::NOTALLOC_CLEAN,
-                                         num_prefix_elems * sizeof(bfloat16_t), num_prefix_elems * sizeof(bfloat16_t));
-                }
-                if (num_prefix_elems < store.num_elems) {
-                    const uint32_t num_bytes = (store.num_elems - num_prefix_elems) * sizeof(bfloat16_t);
-                    asc_copy_ub2gm_align(store.dst + num_prefix_elems, src + num_prefix_elems, 1, num_bytes,
-                                         asc_store_l2_cache_mode::NOTALLOC_CLEAN, num_bytes, num_bytes);
-                }
+                if (store.num_elems)
+                    store_logit_row(store.dst, pending_logits + store_idx * SPLIT_KV + store.src_offset,
+                                    store.src_offset, store.num_elems, EVENT_ID1);
             }
         };
 
@@ -750,22 +951,7 @@ __aicore__ inline void mqa_logits_core_impl(
         asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID2);
         asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID2);
         store_pending_logits();
-
-        if constexpr (kIsPaged and !kUseAscendKVLayout) {
-            // Drain SF credits returned by AIC.
-            for (uint32_t i = 0; i < kNumKVStages; ++ i)
-                if (sub_id == ((i ^ 1u) & 1u))
-                    wait_intra_block(PIPE_MTE3, sub_id, kSFIntraFlagBase + i);
-            for (uint32_t i = 0; i < kNumSFUBStages; ++ i)
-                asc_sync_wait(PIPE_MTE3, PIPE_MTE2, event_t(kSFLoadEventIdx + i));
-        }
-
-        wait_intra_block(PIPE_V, sub_id, 1);
-        asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID2);
-        asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID2);
-        set_intra_block(PIPE_MTE3, sub_id, 1);
-        asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
-        asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
+        drain_sf_and_join(EVENT_ID2);
     }
 }
 

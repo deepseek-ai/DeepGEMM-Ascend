@@ -44,10 +44,10 @@ __simd_callee__ inline void sparse_mqa_logits_make_sf_indices(vector_uint16_t& i
 
 template <
     uint32_t kSparseBlockKV, uint32_t kNumElems, uint32_t kNumHeads, uint32_t kLogitsStride,
-    uint32_t kNumQueries, bool kMappedOutput, bool kIsFP4, bool kConvert
+    uint32_t kNumQueries, bool kMappedOutput, bool kIsFP4, bool kConvert, bool kApplyRelu = false
 >
 __simd_callee__ inline void sparse_mqa_logits_reduce(
-    __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
+    __ubuf__ float* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
     uint32_t mask0_lo, uint32_t mask0_hi, uint32_t mask1_lo, uint32_t mask1_hi,
     __ubuf__ uint32_t* data_src, __ubuf__ uint32_t* data_dst, __ubuf__ uint16_t* sf_dst,
     __ubuf__ uint16_t* mapping, uint32_t map_begin0, uint32_t map_begin1,
@@ -55,29 +55,21 @@ __simd_callee__ inline void sparse_mqa_logits_reduce(
 ) {
     constexpr uint32_t kHeadPitch = aligned(kNumHeads, FRAC_MN);
     constexpr uint32_t kNumVecElems = asc_get_vf_len() / sizeof(bfloat16_t);
+    constexpr uint32_t kNumFP32PerVecReg = asc_get_vf_len() / sizeof(float);
     constexpr uint32_t kNumVecRegs = kNumElems / kNumVecElems;
     constexpr uint32_t kBlocksPerVector = kNumVecElems / kSparseBlockKV;
-    static_assert((kSparseBlockKV == 8 || kSparseBlockKV == 16) && (kNumQueries == 1 || kNumQueries == 2));
+    static_assert((kSparseBlockKV == 8 || kSparseBlockKV == 16) && (kNumQueries == 1));
     static_assert(!kMappedOutput || !kConvert);
-    // For query q and token t, reduce scores s with weights w over H heads:
-    //   a[0] = 0; a[h+1] = mula_bf16(a[h], s[q, h, t], w[q, h]); sum[q, t] = a[H].
-    // s is already ReLU'ed by FIX; mula_bf16 produces a BF16 result at every step.
-    // Interleaved KV conversion does not change the head order.
+    // FP32 accumulation across heads (matching NVIDIA DeepGEMM / FP32 reference):
+    //   a[0] = 0.0f; a[h+1] = fma_fp32(a[h], s_fp32[q, h, t], float(w[q, h])); sum[q, t] = bf16(a[H]).
     const auto all = asc_create_mask_b16(PAT_ALL);
-    vector_bfloat16_t sum[kNumVecRegs][kNumQueries];
+    const auto all_f32 = asc_create_mask_b32(PAT_ALL);
+    vector_float sum_lo[kNumVecRegs];
+    vector_float sum_hi[kNumVecRegs];
     #pragma unroll
     for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
-        #pragma unroll
-        for (uint32_t q_idx = 0; q_idx < kNumQueries; ++ q_idx)
-            asc_duplicate_scalar(sum[vec_idx][q_idx], static_cast<bfloat16_t>(0), all);
-    }
-    vector_int16_t lane, block_lane;
-    asc_arange(lane, static_cast<int16_t>(0));
-    asc_shiftright_scalar(block_lane, lane, __builtin_ctz(kSparseBlockKV), all);
-    vector_uint16_t one, block_bits;
-    if constexpr (!kMappedOutput) {
-        asc_duplicate_scalar(one, static_cast<uint16_t>(1));
-        asc_shiftleft(block_bits, one, block_lane, all);
+        asc_duplicate_scalar(sum_lo[vec_idx], 0.0f, all_f32);
+        asc_duplicate_scalar(sum_hi[vec_idx], 0.0f, all_f32);
     }
     constexpr uint32_t kDataBytes = layout::sparse_mqa_logits::kHeadDim / (kIsFP4 ? 2 : 1);
     constexpr uint32_t kDataWords = kDataBytes / sizeof(uint32_t);
@@ -114,22 +106,42 @@ __simd_callee__ inline void sparse_mqa_logits_reduce(
                 }
             }
             if (kNumHeadSteps == kNumHeads || head_idx < kNumHeads) {
-                vector_bfloat16_t weight0, weight1;
-                asc_loadalign_brc_postupdate(weight0, weight_ptr0, 1);
-                if constexpr (kNumQueries == 2)
-                    asc_loadalign_brc_postupdate(weight1, weight_ptr1, 1);
-                #pragma unroll
-                for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
-                    vector_bfloat16_t value0;
-                    asc_loadalign_postupdate(value0, score_ptr0, kNumVecElems);
-                    asc_mula(sum[vec_idx][0], value0, weight0, all);
-                }
-                if constexpr (kNumQueries == 2) {
+                (void)score_ptr1; (void)weight_ptr1;
+                vector_bfloat16_t weight0_bf16;
+                vector_float weight0;
+                asc_loadalign_brc_postupdate(weight0_bf16, weight_ptr0, 1);
+                asc_bfloat162float(weight0, weight0_bf16, all);
+                if constexpr (kNumVecRegs % 2 == 0) {
+                    #pragma unroll
+                    for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; vec_idx += 2) {
+                        vector_float v0_lo, v0_hi, v1_lo, v1_hi;
+                        asc_loadalign_postupdate(v0_lo, score_ptr0, kNumFP32PerVecReg);
+                        asc_loadalign_postupdate(v0_hi, score_ptr0, kNumFP32PerVecReg);
+                        asc_loadalign_postupdate(v1_lo, score_ptr0, kNumFP32PerVecReg);
+                        asc_loadalign_postupdate(v1_hi, score_ptr0, kNumFP32PerVecReg);
+                        if constexpr (kApplyRelu) {
+                            asc_relu(v0_lo, v0_lo, all_f32);
+                            asc_relu(v0_hi, v0_hi, all_f32);
+                            asc_relu(v1_lo, v1_lo, all_f32);
+                            asc_relu(v1_hi, v1_hi, all_f32);
+                        }
+                        asc_mula(sum_lo[vec_idx], v0_lo, weight0, all_f32);
+                        asc_mula(sum_hi[vec_idx], v0_hi, weight0, all_f32);
+                        asc_mula(sum_lo[vec_idx + 1], v1_lo, weight0, all_f32);
+                        asc_mula(sum_hi[vec_idx + 1], v1_hi, weight0, all_f32);
+                    }
+                } else {
                     #pragma unroll
                     for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
-                        vector_bfloat16_t value1;
-                        asc_loadalign_postupdate(value1, score_ptr1, kNumVecElems);
-                        asc_mula(sum[vec_idx][1], value1, weight1, all);
+                        vector_float v0_lo, v0_hi;
+                        asc_loadalign_postupdate(v0_lo, score_ptr0, kNumFP32PerVecReg);
+                        asc_loadalign_postupdate(v0_hi, score_ptr0, kNumFP32PerVecReg);
+                        if constexpr (kApplyRelu) {
+                            asc_relu(v0_lo, v0_lo, all_f32);
+                            asc_relu(v0_hi, v0_hi, all_f32);
+                        }
+                        asc_mula(sum_lo[vec_idx], v0_lo, weight0, all_f32);
+                        asc_mula(sum_hi[vec_idx], v0_hi, weight0, all_f32);
                     }
                 }
             }
@@ -141,6 +153,14 @@ __simd_callee__ inline void sparse_mqa_logits_reduce(
             asc_gather(values, sf_src, sf_indices, all);
             asc_storealign(sf_dst + row_idx * 2, values, all);
         }
+    }
+    vector_int16_t lane, block_lane;
+    asc_arange(lane, static_cast<int16_t>(0));
+    asc_shiftright_scalar(block_lane, lane, __builtin_ctz(kSparseBlockKV), all);
+    vector_uint16_t one, block_bits;
+    if constexpr (!kMappedOutput) {
+        asc_duplicate_scalar(one, static_cast<uint16_t>(1));
+        asc_shiftleft(block_bits, one, block_lane, all);
     }
     // For one query, view reduced values x and output y as [block, token within block].
     // Mask m[b] is 1 iff this query selects source block b:
@@ -161,7 +181,13 @@ __simd_callee__ inline void sparse_mqa_logits_reduce(
             asc_squeeze_and_storeunalign_init();
         #pragma unroll
         for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
-            auto value = sum[vec_idx][q_idx];
+            vector_float even_f, odd_f;
+            asc_deintlv(even_f, odd_f, sum_lo[vec_idx], sum_hi[vec_idx]);
+            vector_uint16_t res_lo, res_hi;
+            vector_bfloat16_t value;
+            asc_float2bfloat16_rn_sat(reinterpret_cast<vector_bfloat16_t&>(res_lo), even_f, all);
+            asc_float2bfloat16_rn_sat_v2(reinterpret_cast<vector_bfloat16_t&>(res_hi), odd_f, all);
+            asc_or(reinterpret_cast<vector_uint16_t&>(value), res_lo, res_hi, all);
             const uint32_t block_idx = vec_idx * kBlocksPerVector;
             vector_bool mask;
             if constexpr (kMappedOutput) {
@@ -193,19 +219,19 @@ __simd_callee__ inline void sparse_mqa_logits_reduce(
     }
 }
 
-template <uint32_t kSparseBlockKV, uint32_t kNumElems, uint32_t kNumHeads, uint32_t kNumQueries, bool kIsFP4, bool kConvert>
+template <uint32_t kSparseBlockKV, uint32_t kNumElems, uint32_t kNumHeads, uint32_t kNumQueries, bool kIsFP4, bool kConvert, bool kApplyRelu = false>
 __simd_vf__ inline void vf_sparse_mqa_logits_reduce_select(
-    __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
+    __ubuf__ float* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
     uint32_t mask0_lo, uint32_t mask0_hi, uint32_t mask1_lo, uint32_t mask1_hi,
     __ubuf__ uint32_t* data_src, __ubuf__ uint32_t* data_dst, __ubuf__ uint16_t* sf_dst
 ) {
-    sparse_mqa_logits_reduce<kSparseBlockKV, kNumElems, kNumHeads, layout::sparse_mqa_logits::kSplitKV, kNumQueries, false, kIsFP4, kConvert>(
+    sparse_mqa_logits_reduce<kSparseBlockKV, kNumElems, kNumHeads, layout::sparse_mqa_logits::kSplitKV, kNumQueries, false, kIsFP4, kConvert, kApplyRelu>(
         score, weights, logits, mask0_lo, mask0_hi, mask1_lo, mask1_hi, data_src, data_dst, sf_dst, nullptr, 0, 0, 0, 0);
 }
 
 template <uint32_t kSparseBlockKV, uint32_t kNumElems, uint32_t kNumHeads, uint32_t kNumQueries>
 __simd_vf__ inline void vf_sparse_mqa_logits_reduce_scatter(
-    __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
+    __ubuf__ float* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
     __ubuf__ uint16_t* mapping, uint32_t map_begin0, uint32_t map_begin1,
     uint32_t num_selected_blocks0, uint32_t num_selected_blocks1, uint32_t output_begin0, uint32_t output_begin1
 ) {

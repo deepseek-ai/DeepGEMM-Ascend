@@ -23,19 +23,14 @@ __aicore__ constexpr uint32_t get_num_kv_split_blocks(uint32_t num_blocks, uint3
 
 template <uint32_t kSparseBlockKV, uint32_t kNumHeads, bool kIsFP4, bool kConvert = false>
 __aicore__ inline void sparse_mqa_logits_reduce_select(
-    __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
-    uint32_t issued_n, uint32_t num_queries,
-    uint32_t mask0_lo, uint32_t mask0_hi, uint32_t mask1_lo, uint32_t mask1_hi,
+    __ubuf__ float* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
+    uint32_t issued_n, uint32_t mask_lo, uint32_t mask_hi,
     __ubuf__ uint32_t* data_src = nullptr, __ubuf__ uint32_t* data_dst = nullptr, __ubuf__ uint16_t* sf_dst = nullptr
 ) {
     const auto reduce = [&](auto num_elems) __aicore__ {
         constexpr uint32_t kNumElems = decltype(num_elems)::value;
-        if (num_queries == 2)
-            vf_sparse_mqa_logits_reduce_select<kSparseBlockKV, kNumElems, kNumHeads, 2, kConvert && kIsFP4, kConvert>(
-                score, weights, logits, mask0_lo, mask0_hi, mask1_lo, mask1_hi, data_src, data_dst, sf_dst);
-        else
-            vf_sparse_mqa_logits_reduce_select<kSparseBlockKV, kNumElems, kNumHeads, 1, kConvert && kIsFP4, kConvert>(
-                score, weights, logits, mask0_lo, mask0_hi, 0, 0, data_src, data_dst, sf_dst);
+        vf_sparse_mqa_logits_reduce_select<kSparseBlockKV, kNumElems, kNumHeads, 1, kConvert && kIsFP4, kConvert, true>(
+            score, weights, logits, mask_lo, mask_hi, 0, 0, data_src, data_dst, sf_dst);
     };
     constexpr uint32_t kNumVecElems = asc_get_vf_len() / sizeof(bfloat16_t);
     switch (issued_n / kNumVecElems) {
@@ -123,14 +118,22 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
     constexpr uint32_t kNumKVStages = 4;
     constexpr uint32_t kNumL0CStages = 2;
     constexpr uint32_t kNumLogitsStages = 3;
-    constexpr uint32_t kNumWeightStages = kNumQueriesPerMMA;
-    constexpr ub_ptr<bfloat16_t> ub_score(kMMAHeads, kSplitKV, 0);
+    constexpr uint32_t kNumWeightStages = kNumMMAsPerQBlock;
+    // Split each 2-query L0C score tile across both AIVs (DUAL_DST_SPLIT_M) so each AIV holds
+    // one FP32 query slice per stage, preserving 2-stage KV gather/convert fusion in UB.
+    constexpr ub_ptr<float> ub_score(kHeadPitch, kSplitKV, 0);
     constexpr uint32_t kGatherStageBytes = kGatherRows * (kDataBytes + kSparseSFBytes) + (kGatherRows + 1) * kDataBytes;
     constexpr uint32_t kFixedUBBytes = (kNumWeightStages * kHeadPitch +
-                                        kNumLogitsStages * kNumQueriesPerMMA * kSplitKV) * sizeof(bfloat16_t) + asc_get_vf_len();
-    // Reserve two scores, prefer double-buffered gather, then use spare UB for a third score.
+                                        kNumLogitsStages * kSplitKV) * sizeof(bfloat16_t) + asc_get_vf_len();
+    // Keep >= 2 score stages so AIC never stalls between the two MMAs of a KV split, and use
+    // 2 gather stages whenever UB fits to overlap KV conversion with score reduction.
     constexpr uint32_t kNumGatherStages = ub_score.offset(2) + kFixedUBBytes + 2 * kGatherStageBytes <= kSparseUBBytes ? 2 : 1;
-    constexpr uint32_t kNumScoreStages = ub_score.offset(3) + kFixedUBBytes + kNumGatherStages * kGatherStageBytes <= kSparseUBBytes ? 3 : 2;
+    constexpr uint32_t kScoreCapacity = (kSparseUBBytes - kFixedUBBytes - kNumGatherStages * kGatherStageBytes) / ub_score.offset(1);
+    // Intra-block flags 3 and 4 are reserved for KV L1 handoff, leaving flags 0..2 for score stages.
+    constexpr uint32_t kNumScoreStages = kScoreCapacity < 3 ? kScoreCapacity : 3;
+    constexpr uint32_t kDrainSplits = 2;
+    static_assert(kNumScoreStages >= 2 && kNumScoreStages <= 3);
+    static_assert(kDrainSplits >= 1 && kDrainSplits < kNumKVStages);
     constexpr uint32_t kGatherEventBase = kNumLogitsStages + 1;
     constexpr uint32_t kGatherNDEventBase = kNumWeightStages;
     static_assert(kGatherEventBase + kNumGatherStages <= 8);
@@ -145,7 +148,7 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
     constexpr l0c_ptr<float> l0c(kMMAHeads, kSplitKV);
 
     constexpr ub_ptr<bfloat16_t> ub_weights(1, kHeadPitch, ub_score.offset(kNumScoreStages));
-    constexpr ub_ptr<bfloat16_t> ub_selected_logits(kNumQueriesPerMMA, kSplitKV, ub_weights.offset(kNumWeightStages));
+    constexpr ub_ptr<bfloat16_t> ub_selected_logits(1, kSplitKV, ub_weights.offset(kNumWeightStages));
     constexpr ub_ptr<uint8_t> ub_gather_nd(kGatherRows, kDataBytes + kSparseSFBytes, ub_selected_logits.offset(kNumLogitsStages));
     constexpr ub_ptr<uint8_t> ub_kv_nz(kGatherRows + 1, kDataBytes, ub_gather_nd.offset(kNumGatherStages) + asc_get_vf_len());
     static_assert(ub_kv_nz.offset(kNumGatherStages) <= kSparseUBBytes);
@@ -217,17 +220,26 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
                 asc_sync_notify(PIPE_MTE1, PIPE_M, static_cast<event_t>(0));
                 asc_sync_wait(PIPE_MTE1, PIPE_M, static_cast<event_t>(0));
                 for (uint32_t mma_idx = 0; mma_idx < num_mmas; ++ mma_idx) {
-                    const uint32_t score_stage_idx = kv_split_idx % kNumScoreStages;
-                    const uint32_t issued_m = min(kNumQueriesPerMMA, task.num_q_block_queries - mma_idx * kNumQueriesPerMMA) * kHeadPitch;
+                    const uint32_t score_stage_idx = (kv_split_idx * num_mmas + mma_idx) % kNumScoreStages;
+                    const uint32_t num_queries = min(kNumQueriesPerMMA, task.num_q_block_queries - mma_idx * kNumQueriesPerMMA);
+                    const uint32_t issued_m = num_queries * kHeadPitch;
                     const auto l0c_tile = l0c[l0c_stage_idx].as_mad_aligned(issued_m, issued_n);
                     mad(l0c_tile, l0a[mma_idx], l0b_tile, issued_m, issued_n, kHeadDim,
                         asc_unit_flag_mode::ENABLE_UPDATE, true);
-                    wait_intra_block(PIPE_FIX, mma_idx, score_stage_idx);
-                    copy_l0c_to_ub(ub_score[score_stage_idx].as_mad_aligned(kMMAHeads, issued_n), l0c_tile,
-                                   issued_m, issued_n, asc_dual_dst_mode::DUAL_DST_DISABLE, mma_idx,
-                                   infer_quant_mode<bfloat16_t, float>(), true, false,
+                    wait_intra_block(PIPE_FIX, 0, score_stage_idx);
+                    if (num_queries == 2)
+                        wait_intra_block(PIPE_FIX, 1, score_stage_idx);
+                    // DUAL_DST_SPLIT_M writes both AIVs concurrently (2x FixPipe->UB bandwidth);
+                    // hardware requires plain Nz2ND (relu=false), so AIV applies asc_relu in FP32.
+                    copy_l0c_to_ub(ub_score[score_stage_idx].as_mad_aligned(kHeadPitch, issued_n),
+                                   l0c_tile, issued_m, issued_n,
+                                   num_queries == 2 ? asc_dual_dst_mode::DUAL_DST_SPLIT_M
+                                                    : asc_dual_dst_mode::DUAL_DST_DISABLE,
+                                   0, infer_quant_mode<float, float>(), false, false,
                                    asc_unit_flag_mode::ENABLE_UPDATE);
-                    set_intra_block(PIPE_FIX, mma_idx, score_stage_idx);
+                    set_intra_block(PIPE_FIX, 0, score_stage_idx);
+                    if (num_queries == 2)
+                        set_intra_block(PIPE_FIX, 1, score_stage_idx);
                     l0c_stage_idx = (l0c_stage_idx + 1) % kNumL0CStages;
                 }
                 asc_sync_notify(PIPE_M, PIPE_MTE1, static_cast<event_t>(0));
@@ -255,18 +267,18 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
             const uint32_t num_merged_kv_blocks = q_block_headers[task.query_begin].num_merged_kv_blocks;
             const auto q_block_physical_kv_token_starts = physical_kv_token_starts + static_cast<uint64_t>(task.query_begin) * num_max_sparse_blocks;
             const auto q_block_kv_splits = kv_split_outputs + static_cast<uint64_t>(task.query_begin) * ceil_div(num_max_sparse_blocks, kBlocksPerSplitKV);
-            const uint32_t q_token_offset = aiv_idx * kNumQueriesPerMMA;
-            const uint32_t q_token_idx = task.query_begin + q_token_offset;
-            const uint32_t num_owned_queries = task.num_q_block_queries > q_token_offset ?
-                min(kNumQueriesPerMMA, task.num_q_block_queries - q_token_offset) : 0;
+            const uint32_t num_mmas = ceil_div(task.num_q_block_queries, kNumQueriesPerMMA);
+            // AIV 0 owns even queries {0, 2}; AIV 1 owns odd queries {1, 3} matching DUAL_DST_SPLIT_M.
+            const uint32_t num_owned_queries = (task.num_q_block_queries + 1 - aiv_idx) / kNumQueriesPerMMA;
             // Warm the second KV split guard before the first gather.
             const uint32_t second_kv_split_idx = task.kv_split_begin + 1;
             if (num_kv_splits >= 2 && get_num_kv_split_blocks<kSparseBlockKV>(num_merged_kv_blocks, second_kv_split_idx) == kBlocksPerSplitKV)
                 asc_datacache_preload(reinterpret_cast<__gm__ uint64_t*>(
                     q_block_physical_kv_token_starts + (task.kv_split_begin + 2) * kBlocksPerSplitKV - 1), 0);
             for (uint32_t q_idx = 0; q_idx < num_owned_queries; ++ q_idx) {
+                const uint32_t q_local = q_idx * kNumQueriesPerMMA + aiv_idx;
                 asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(q_idx));
-                copy_gm_to_ub(ub_weights[q_idx].ptr(), weights.index(q_token_idx + q_idx, 0).ptr(),
+                copy_gm_to_ub(ub_weights[q_idx].ptr(), weights.index(task.query_begin + q_local, 0).ptr(),
                               1, kNumHeads, weights.stride_outer * sizeof(bfloat16_t),
                               asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
                 asc_sync_notify(PIPE_MTE2, PIPE_V, static_cast<event_t>(q_idx));
@@ -293,7 +305,7 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
                 prefetch_kv(q_block_physical_kv_token_starts + task.kv_split_begin * kBlocksPerSplitKV,
                             get_num_kv_split_blocks<kSparseBlockKV>(num_merged_kv_blocks, task.kv_split_begin), gather_sub_idx);
             kv_prefetched = false;
-            for (uint32_t iter = 0; iter < num_kv_splits + kNumScoreStages; ++ iter) {
+            for (uint32_t iter = 0; iter < num_kv_splits + kDrainSplits; ++ iter) {
                 if (iter < num_kv_splits) {
                     // Warm output metadata before KV convert and compute.
                     auto kv_split = q_block_kv_splits + task.kv_split_begin + iter;
@@ -352,57 +364,51 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
                         }
                     }
                 }
-                if (iter < kNumScoreStages)
+                if (iter < kDrainSplits)
                     continue;
-                const uint32_t kv_split_idx = iter - kNumScoreStages;
+                const uint32_t kv_split_idx = iter - kDrainSplits;
                 const uint32_t issued_n = aligned(
                     get_num_kv_split_blocks<kSparseBlockKV>(num_merged_kv_blocks, task.kv_split_begin + kv_split_idx) * kSparseBlockKV, kNumVecElems);
                 auto kv_split = q_block_kv_splits + task.kv_split_begin + kv_split_idx;
-                const uint32_t score_stage_idx = kv_split_idx % kNumScoreStages;
-                if (!num_owned_queries)
-                    continue;
-                const uint32_t output0 = kv_split->output_ranges[q_token_offset];
-                const uint32_t output1 = num_owned_queries == 2 ? kv_split->output_ranges[q_token_offset + 1] : 0;
-                const bool has_output = (output0 | output1) >> 16;
-                wait_intra_block(PIPE_V, aiv_idx, score_stage_idx);
-                if (has_output) {
-                    asc_sync_wait(PIPE_MTE3, PIPE_V, static_cast<event_t>(logits_stage_idx));
-                    // Fusion needs a second gather stage to overlap convert with reduction.
-                    if (kNumGatherStages > 1 && (iter + 1 < num_kv_splits || (kv_prefetched && !kv_converted))) {
-                        asc_sync_wait(PIPE_MTE2, PIPE_V, static_cast<event_t>(kGatherNDEventBase + gather_stage_idx));
-                        sparse_mqa_logits_reduce_select<kSparseBlockKV, kNumHeads, kIsFP4, true>(
-                            ub_score[score_stage_idx].ptr(), ub_weights.ptr(), ub_selected_logits[logits_stage_idx].ptr(),
-                            issued_n, num_owned_queries, kv_split->masks[q_token_offset].lo, kv_split->masks[q_token_offset].hi,
-                            num_owned_queries == 2 ? kv_split->masks[q_token_offset + 1].lo : 0,
-                            num_owned_queries == 2 ? kv_split->masks[q_token_offset + 1].hi : 0,
-                            ub_gather_nd[gather_stage_idx].template ptr<uint32_t>(),
-                            ub_kv_nz[gather_stage_idx].template ptr<uint32_t>(),
-                            reinterpret_cast<__ubuf__ uint16_t*>(ub_gather_nd[gather_stage_idx].addr +
-                                                                 kGatherRows * kDataBytes));
-                        kv_converted = true;
-                    } else {
-                        sparse_mqa_logits_reduce_select<kSparseBlockKV, kNumHeads, kIsFP4>(
-                            ub_score[score_stage_idx].ptr(), ub_weights.ptr(), ub_selected_logits[logits_stage_idx].ptr(),
-                            issued_n, num_owned_queries, kv_split->masks[q_token_offset].lo, kv_split->masks[q_token_offset].hi,
-                            num_owned_queries == 2 ? kv_split->masks[q_token_offset + 1].lo : 0,
-                            num_owned_queries == 2 ? kv_split->masks[q_token_offset + 1].hi : 0);
-                    }
-                }
-                set_intra_block(PIPE_V, aiv_idx, score_stage_idx);
-                if (has_output) {
-                    asc_sync_notify(PIPE_V, PIPE_MTE3, static_cast<event_t>(logits_stage_idx));
-                    asc_sync_wait(PIPE_V, PIPE_MTE3, static_cast<event_t>(logits_stage_idx));
-                    for (uint32_t q_idx = 0; q_idx < num_owned_queries; ++ q_idx) {
-                        const uint32_t output_desc = q_idx ? output1 : output0;
-                        const uint32_t num_output_tokens = output_desc >> 16;
-                        if (num_output_tokens) {
-                            copy_ub_to_gm(logits.index(q_token_idx + q_idx, output_desc & 0xffffu).ptr(),
-                                          ub_selected_logits[logits_stage_idx].ptr() + q_idx * kSplitKV, 1, num_output_tokens,
-                                          num_output_tokens * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                for (uint32_t mma_idx = 0; mma_idx < num_owned_queries; ++ mma_idx) {
+                    const uint32_t q_local = mma_idx * kNumQueriesPerMMA + aiv_idx;
+                    const uint32_t score_stage_idx = (kv_split_idx * num_mmas + mma_idx) % kNumScoreStages;
+                    const uint32_t output_desc = kv_split->output_ranges[q_local];
+                    const uint32_t num_output_tokens = output_desc >> 16;
+                    wait_intra_block(PIPE_V, aiv_idx, score_stage_idx);
+                    if (num_output_tokens) {
+                        asc_sync_wait(PIPE_MTE3, PIPE_V, static_cast<event_t>(logits_stage_idx));
+                        // Prefer fusing KV conversion into the last active MMA of this split so the earlier
+                        // score stage credit returns to AIC immediately.
+                        const bool next_mma_active = (mma_idx + 1 < num_owned_queries) &&
+                            ((kv_split->output_ranges[q_local + kNumQueriesPerMMA] >> 16) != 0);
+                        if (kNumGatherStages > 1 && !next_mma_active && !kv_converted &&
+                            (iter + 1 < num_kv_splits || kv_prefetched)) {
+                            asc_sync_wait(PIPE_MTE2, PIPE_V, static_cast<event_t>(kGatherNDEventBase + gather_stage_idx));
+                            sparse_mqa_logits_reduce_select<kSparseBlockKV, kNumHeads, kIsFP4, true>(
+                                ub_score[score_stage_idx].ptr(), ub_weights[mma_idx].ptr(), ub_selected_logits[logits_stage_idx].ptr(),
+                                issued_n, kv_split->masks[q_local].lo, kv_split->masks[q_local].hi,
+                                ub_gather_nd[gather_stage_idx].template ptr<uint32_t>(),
+                                ub_kv_nz[gather_stage_idx].template ptr<uint32_t>(),
+                                reinterpret_cast<__ubuf__ uint16_t*>(ub_gather_nd[gather_stage_idx].addr +
+                                                                     kGatherRows * kDataBytes));
+                            kv_converted = true;
+                        } else {
+                            sparse_mqa_logits_reduce_select<kSparseBlockKV, kNumHeads, kIsFP4>(
+                                ub_score[score_stage_idx].ptr(), ub_weights[mma_idx].ptr(), ub_selected_logits[logits_stage_idx].ptr(),
+                                issued_n, kv_split->masks[q_local].lo, kv_split->masks[q_local].hi);
                         }
                     }
-                    asc_sync_notify(PIPE_MTE3, PIPE_V, static_cast<event_t>(logits_stage_idx));
-                    logits_stage_idx = (logits_stage_idx + 1) % kNumLogitsStages;
+                    set_intra_block(PIPE_V, aiv_idx, score_stage_idx);
+                    if (num_output_tokens) {
+                        asc_sync_notify(PIPE_V, PIPE_MTE3, static_cast<event_t>(logits_stage_idx));
+                        asc_sync_wait(PIPE_V, PIPE_MTE3, static_cast<event_t>(logits_stage_idx));
+                        copy_ub_to_gm(logits.index(task.query_begin + q_local, output_desc & 0xffffu).ptr(),
+                                      ub_selected_logits[logits_stage_idx].ptr(), 1, num_output_tokens,
+                                      num_output_tokens * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                        asc_sync_notify(PIPE_MTE3, PIPE_V, static_cast<event_t>(logits_stage_idx));
+                        logits_stage_idx = (logits_stage_idx + 1) % kNumLogitsStages;
+                    }
                 }
             }
             for (uint32_t q_idx = 0; q_idx < num_owned_queries; ++ q_idx)
