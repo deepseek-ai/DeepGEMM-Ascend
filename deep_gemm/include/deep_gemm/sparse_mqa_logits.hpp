@@ -154,7 +154,7 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
     static_assert(l0b.offset(1) <= L0BSizeBytes);
     static_assert(l0c.offset(kNumL0CStages) <= L0CSizeBytes);
 
-    SparseMQALogitsScheduler<kSparseBlockKV> scheduler(get_block_idx(), q_block_headers, schedule);
+    SparseMQALogitsScheduler<kSparseBlockKV> scheduler(block_idx, q_block_headers, schedule);
     SparseMQALogitsTask task;
     uint32_t kv_stage_idx = 0;
     if ASCEND_IS_AIC {

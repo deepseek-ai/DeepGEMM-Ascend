@@ -315,7 +315,7 @@ __global__ __mix__(0, 1) void sparse_mqa_logits_metadata(
     const auto physical_kv_token_starts = reinterpret_cast<__gm__ uint32_t*>(metadata_base + layout.physical_blocks_offset);
     const auto kv_split_outputs = reinterpret_cast<__gm__ QBlockSplitKVOutputInfo*>(metadata_base + layout.kv_split_outputs_offset);
     const auto schedule = reinterpret_cast<__gm__ ScheduleBoundary*>(metadata_base + layout.schedule_offset);
-    if (get_block_idx() == 0) {
+    if (block_idx == 0) {
         const auto metadata_header = reinterpret_cast<__gm__ MetadataHeader*>(metadata);
         metadata_header->num_max_sparse_blocks = layout.num_max_sparse_blocks;
         metadata_header->physical_blocks_offset = layout.physical_blocks_offset;
@@ -327,8 +327,8 @@ __global__ __mix__(0, 1) void sparse_mqa_logits_metadata(
     const ub_ptr<uint32_t> ub_workspace(kSparseUBBytes / sizeof(uint32_t), 1);
     const uint32_t capacity = layout.num_max_sparse_blocks;
     const uint32_t row_stride = (capacity + 63u) / 64u * 64u;
-    const uint32_t q_token_begin = static_cast<uint64_t>(num_q_tokens) * get_block_idx() / kNumMetadataCores;
-    const uint32_t q_token_end = static_cast<uint64_t>(num_q_tokens) * (get_block_idx() + 1) / kNumMetadataCores;
+    const uint32_t q_token_begin = static_cast<uint64_t>(num_q_tokens) * block_idx / kNumMetadataCores;
+    const uint32_t q_token_end = static_cast<uint64_t>(num_q_tokens) * (block_idx + 1) / kNumMetadataCores;
     const uint32_t q_block_begin = (q_token_begin + kBlockQ - 1) / kBlockQ * kBlockQ;
     for (uint32_t query_begin = q_block_begin; query_begin < q_token_end; query_begin += kBlockQ) {
         const uint32_t num_remaining_queries = num_q_tokens - query_begin;
@@ -364,10 +364,10 @@ __global__ __mix__(0, 1) void sparse_mqa_logits_metadata(
         asc_sync_inter_arrive(PIPE_V, 0);
         asc_sync_inter_wait(PIPE_S, 0);
     }
-    if (get_block_idx() < kNumScheduleCores)
+    if (block_idx < kNumScheduleCores)
         asc_vf_call<sparse_mqa_logits_schedule_vf<kSparseBlockKV, kNumAICores, kNumScheduleCores>>(
             cce::dim3(kNumMetadataThreads),
-            get_block_idx(), num_q_tokens, q_block_headers, schedule, ub_workspace.ptr());
+            block_idx, num_q_tokens, q_block_headers, schedule, ub_workspace.ptr());
 }
 
 } // namespace deep_gemm::sparse_mqa_logits_metadata
