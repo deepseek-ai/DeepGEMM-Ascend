@@ -191,7 +191,7 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
     const uint32_t first_begin = ranges[2 * block_idx].begin, second_begin = ranges[2 * block_idx + 1].begin;
     const uint32_t num_first_kv_splits = ranges[2 * block_idx].end - first_begin;
     const uint64_t num_kv_splits = num_first_kv_splits + static_cast<uint64_t>(ranges[2 * block_idx + 1].end - second_begin);
-    const auto kv_split_records = reinterpret_cast<__gm__ SplitKV*>(ranges + 2 * get_block_num());
+    const auto kv_split_records = reinterpret_cast<__gm__ SplitKV*>(ranges + 2 * block_num);
     const auto get_kv_split = [&](uint64_t kv_split_idx) __aicore__ {
         return kv_split_records + (kv_split_idx < num_first_kv_splits ? first_begin + kv_split_idx : second_begin + kv_split_idx - num_first_kv_splits);
     };
