@@ -89,6 +89,7 @@ constexpr PipeEvent<PIPE_MTE2, PIPE_S> kPeerOffsetsFull{0};
 
 // AIV0/AIV1: reduce events 5–7, UB reuse, and output completion
 constexpr uint32_t kNumReduceStages = 2, kMaxReduceStages = 3;
+constexpr uint32_t kMinCombineTokensEP8 = 1024;
 static_assert(kNumPullStages + kMaxReduceStages <= kNumPipeEvents);
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kReduceFull{5};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kReduceOutputFull{5};
@@ -112,6 +113,7 @@ struct CombineReduceState {
     uint32_t num_remaining_tokens;
 
     bool shared_output_ready = false;
+    bool dense_resume = false;  // Only valid while resuming the same token
     uint32_t blocking_rank_idx = 0;
     uint64_t combine_ready_prefix[kWorkspace.config.num_ranks]{};
 
@@ -275,7 +277,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
         }
 
         // Reuse first-chunk validity checks when loading the inputs.
-        bool all_routes_valid = state.channel_idx == 0;
+        constexpr bool kCacheDense = kConfig.num_ranks == 8 and kConfig.num_topk == 16 and
+            not kHasSharedExperts and not kRMSNorm and std::is_same_v<rmsnorm_type, bfloat16_t>;
+        bool all_routes_valid = state.channel_idx == 0 or (kCacheDense and state.dense_resume);
         if (state.channel_idx == 0) {
             uint64_t metadata = 0;
             for (uint32_t topk_slot_idx = 0; topk_slot_idx < kConfig.num_topk; ++ topk_slot_idx) {
@@ -290,6 +294,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     return false;
                 }
             }
+            // A blocked scan returns above. Only early reduction can pause between chunks.
+            if constexpr (kCacheDense and not kFinalCombine)
+                state.dense_resume = num_tokens >= kMinCombineTokensEP8 and all_routes_valid;
         }
 
         for (uint32_t channel_base = state.channel_idx; channel_base < kConfig.hidden; channel_base += num_chunk_channels) {
@@ -804,6 +811,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
 
     uint32_t num_routed_m_blocks = 0;  // Routed pool only; shared blocks are separate
+    constexpr uint32_t kTailStep = 4;
+    static_assert(kNumCompletionMBlocks % kTailStep == 0);
+    uint32_t tail_begin = ~0u;
     bool metadata_ready = false;
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
 
@@ -971,6 +981,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx)) == layout::kMetadataComplete) {
             asc_sync_data_barrier(DSB_DDR);
             num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
+            // Subdivide only the last completion group. Keep every fence used for ring reuse.
+            if constexpr (not kLowLatency and not kRMSNorm and std::is_same_v<rmsnorm_type, bfloat16_t> and
+                          kConfig.num_ranks == 8 and kConfig.num_experts == 384 and kConfig.num_topk == 6) {
+                if (num_tokens >= kMinCombineTokensEP8 and num_routed_m_blocks > 0)
+                    tail_begin = (num_routed_m_blocks - 1) / kNumCompletionMBlocks * kNumCompletionMBlocks;
+            }
             metadata_ready = true;
         }
         if (epi.phase == sched::BlockPhase::kNone or epi.phase == sched::BlockPhase::kDone)
@@ -1131,7 +1147,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
             // Enqueue completion publication after this batch's stores, including empty row owners
             if ((not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
-                (push.pool_block_idx % kNumCompletionMBlocks == 0 or (not kLowLatency and push.pool_block_idx == num_routed_m_blocks)))
+                (push.pool_block_idx % kNumCompletionMBlocks == 0 or
+                 (push.pool_block_idx > tail_begin and push.pool_block_idx % kTailStep == 0) or
+                 (not kLowLatency and push.pool_block_idx == num_routed_m_blocks)))
                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
         }
     };
@@ -1141,7 +1159,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto advance_combine_completion = [&]() __aicore__ {
         if (published_prefix == ~uint64_t{0})
             return;
-        const uint32_t pool_block_end = min(static_cast<uint32_t>(published_prefix) + kNumCompletionMBlocks, num_routed_m_blocks);
+        const uint32_t step = published_prefix >= tail_begin ? kTailStep : kNumCompletionMBlocks;
+        const uint32_t pool_block_end = min(static_cast<uint32_t>(published_prefix) + step, num_routed_m_blocks);
         if (push.pool_block_idx < pool_block_end)
             return;
         if (pool_block_end != 0 and not comm::is_block_ready<kWorkspace>(
