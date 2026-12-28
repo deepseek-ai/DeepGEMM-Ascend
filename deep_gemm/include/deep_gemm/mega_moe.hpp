@@ -408,17 +408,25 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 
     // Weight staging; final reduction reuses UB after MTE3 drains
     constexpr ub_ptr<uint8_t> ub_fp4(1, L0BSizeBytes / 2);
-    constexpr ub_ptr<uint8_t> ub_nz(1, L0BSizeBytes, ub_fp4.offset(kNumFP4Stages));
-    // Large-batch streaming mode (!kLowLatency) keeps 1 NZ slot to reserve UB for early combine reduction
-    constexpr uint32_t kNumNZStages = kLowLatency ? 2 : 1;
-    constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_nz.offset(1));
+    // Overlap conversion with the previous NZ transfer. Keep the original streaming
+    // layout if the remaining UB cannot hold early reduction and RMSNorm scratch.
+    constexpr uint32_t kStreamFP4Stages = 3;
+    constexpr uint32_t kReduceStart = ub_fp4.offset(kStreamFP4Stages) + 2 * L0BSizeBytes;
+    constexpr bool kStreamDoubleNZ = not kLowLatency and
+        make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(kReduceStart).shape_n > 0 and
+        (not kRMSNorm or kReduceStart + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
+    constexpr uint32_t kNumWeightFP4Stages = kStreamDoubleNZ ? kStreamFP4Stages : kNumFP4Stages;
+    constexpr uint32_t kNumNZStages = (kLowLatency or kStreamDoubleNZ) ? 2 : 1;
+    constexpr ub_ptr<uint8_t> ub_nz(1, L0BSizeBytes, ub_fp4.offset(kNumWeightFP4Stages));
+    // Low latency only reduces after MTE3 drains and can reuse the second NZ slot.
+    constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_nz.offset(kLowLatency ? 1 : kNumNZStages));
     static_assert(ub_nz.offset(kNumNZStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0, "AIV0 UB overflow");
 
     if constexpr (not kLowLatency and kRMSNorm)
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
 
     // Initialize UB reuse credits; AIC releases the initial L1B credits
-    notify<PIPE_V, PIPE_MTE2, kNumFP4Stages>(kFP4Empty);
+    notify<PIPE_V, PIPE_MTE2, kNumWeightFP4Stages>(kFP4Empty);
     notify<PIPE_MTE3, PIPE_V, kNumNZStages>(kNZEmpty);
 
     sched::LinearTaskState schedule{{0, 0, ~0u, ~0u}};
@@ -472,7 +480,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
             asc_copy_ub2l1(l1b[l1b_stage_idx].template ptr<uint8_t>(), ub_nz[nz_stage_idx].ptr(), BLOCK_K / FRAC_K, BLOCK_N, 0, 0);
             notify_intra_block<PIPE_MTE3, 0>(kL1BFull, l1b_stage_idx);
             notify<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
-            fp4_stage_idx = (fp4_stage_idx + 1) % kNumFP4Stages;
+            fp4_stage_idx = (fp4_stage_idx + 1) % kNumWeightFP4Stages;
             nz_stage_idx = (nz_stage_idx + 1) % kNumNZStages;
             l1b_stage_idx = (l1b_stage_idx + 1) % kNumL1BStages;
             if constexpr (not kLowLatency)
