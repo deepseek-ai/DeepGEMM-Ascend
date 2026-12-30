@@ -1,6 +1,8 @@
 #pragma once
 
+#if __NPU_ARCH__ != 9201
 #include <kernel_operator.h>
+#endif
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/sparse_mqa_logits.hpp>
@@ -95,13 +97,17 @@ __aicore__ __attribute__((noinline)) void sparse_mqa_logits_gather_kv_aiv(
 }
 
 template <bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV>
-__global__ __mix__(1, 2) void sparse_mqa_logits_impl(
+__global__ DG_MIXED_KERNEL void sparse_mqa_logits_impl(
     gm_ptr<uint8_t, Major::K> q, gm_ptr<uint8_t, Major::K> kv, __gm__ int16_t* kv_sf,
     __gm__ int16_t* sf_q,
     gm_ptr<bfloat16_t, Major::K> weights, gm_ptr<bfloat16_t, Major::K> logits,
     __gm__ uint32_t* metadata, uint32_t num_kv_tokens
 ) {
+#if __NPU_ARCH__ == 9201
+    asc_init();
+#else
     AscendC::InitSocState();
+#endif
     static_assert(kSparseBlockKV == 8 || kSparseBlockKV == 16);
     const auto metadata_header = reinterpret_cast<__gm__ MetadataHeader*>(metadata);
     const uint32_t num_max_sparse_blocks = metadata_header->num_max_sparse_blocks;
@@ -115,7 +121,7 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
     constexpr uint32_t kHeadPitch = aligned(kNumHeads, FRAC_MN);
     constexpr uint32_t kBlocksPerSplitKV = kSplitKV / kSparseBlockKV;
     constexpr uint32_t kMMAHeads = kNumQueriesPerMMA * kHeadPitch;
-    constexpr uint32_t kGatherRows = kSplitKV / 2;
+    constexpr uint32_t kGatherRows = kSplitKV / kMixedAIVs;
     constexpr uint32_t kSFPairs = kHeadDim / MX_SF_DIVISOR;
     constexpr uint32_t kDataBytes = kHeadDim / (kIsFP4 ? 2 : 1);
     using qk_dtype_t = std::conditional_t<kIsFP4, float4_e2m1x2_t, float8_e4m3_t>;
@@ -128,9 +134,11 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
     constexpr uint32_t kGatherStageBytes = kGatherRows * (kDataBytes + kSparseSFBytes) + (kGatherRows + 1) * kDataBytes;
     constexpr uint32_t kFixedUBBytes = (kNumWeightStages * kHeadPitch +
                                         kNumLogitsStages * kNumQueriesPerMMA * kSplitKV) * sizeof(bfloat16_t) + asc_get_vf_len();
-    // Reserve two scores, prefer double-buffered gather, then use spare UB for a third score.
-    constexpr uint32_t kNumGatherStages = ub_score.offset(2) + kFixedUBBytes + 2 * kGatherStageBytes <= kSparseUBBytes ? 2 : 1;
-    constexpr uint32_t kNumScoreStages = ub_score.offset(3) + kFixedUBBytes + kNumGatherStages * kGatherStageBytes <= kSparseUBBytes ? 3 : 2;
+    // A single AIV gathers the entire split. The fused conversion assumes half a split.
+    constexpr uint32_t kNumGatherStages = kMixedAIVs == 2 && ub_score.offset(2) + kFixedUBBytes + 2 * kGatherStageBytes <= kSparseUBBytes ? 2 : 1;
+    constexpr uint32_t kScoreCapacity = (kSparseUBBytes - kFixedUBBytes - kNumGatherStages * kGatherStageBytes) / ub_score.offset(1);
+    constexpr uint32_t kNumScoreStages = kScoreCapacity < 3 ? kScoreCapacity : 3;
+    static_assert(kNumScoreStages >= 1);
     constexpr uint32_t kGatherEventBase = kNumLogitsStages + 1;
     constexpr uint32_t kGatherNDEventBase = kNumWeightStages;
     static_assert(kGatherEventBase + kNumGatherStages <= 8);
@@ -154,7 +162,7 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
     static_assert(l0b.offset(1) <= L0BSizeBytes);
     static_assert(l0c.offset(kNumL0CStages) <= L0CSizeBytes);
 
-    SparseMQALogitsScheduler<kSparseBlockKV> scheduler(get_block_idx(), q_block_headers, schedule);
+    SparseMQALogitsScheduler<kSparseBlockKV> scheduler(block_idx, q_block_headers, schedule);
     SparseMQALogitsTask task;
     uint32_t kv_stage_idx = 0;
     if ASCEND_IS_AIC {
@@ -163,7 +171,7 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
         const gm_ptr<int16_t> sf_q_t(kSFPairs, reinterpret_cast<uintptr_t>(sf_q));
         set_flags<PIPE_M, PIPE_MTE1, 2>();
         set_flags<PIPE_MTE1, PIPE_MTE2, kNumMMAsPerQBlock>();
-        for (uint32_t sub_idx = 0; sub_idx < 2; ++ sub_idx)
+        for (uint32_t sub_idx = 0; sub_idx < kMixedAIVs; ++ sub_idx)
             for (uint32_t stage_idx = 0; stage_idx < kNumKVStages; ++ stage_idx)
                 set_intra_block(PIPE_MTE1, sub_idx, 4);
         uint32_t l0c_stage_idx = 0;
@@ -207,13 +215,13 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
                 const uint32_t issued_n = aligned(
                     get_num_kv_split_blocks<kSparseBlockKV>(num_merged_kv_blocks, task.kv_split_begin + kv_split_idx) * kSparseBlockKV, kNumVecElems);
                 wait_intra_block(PIPE_MTE1, 0, 3);
-                wait_intra_block(PIPE_MTE1, 1, 3);
+                if constexpr (kMixedAIVs == 2) wait_intra_block(PIPE_MTE1, 1, 3);
                 asc_sync_wait(PIPE_M, PIPE_MTE1, static_cast<event_t>(0));
                 const auto l0b_tile = l0b.as_mad_aligned(issued_n, kHeadDim);
                 copy_l1_to_l0b(l0b_tile, l1kv[kv_stage_idx], 0, 0);
                 copy_l1_to_l0b_mx(l0b_tile, l1_sf_kv[kv_stage_idx], 0, 0, kHeadDim);
                 set_intra_block(PIPE_MTE1, 0, 4);
-                set_intra_block(PIPE_MTE1, 1, 4);
+                if constexpr (kMixedAIVs == 2) set_intra_block(PIPE_MTE1, 1, 4);
                 asc_sync_notify(PIPE_MTE1, PIPE_M, static_cast<event_t>(0));
                 asc_sync_wait(PIPE_MTE1, PIPE_M, static_cast<event_t>(0));
                 for (uint32_t mma_idx = 0; mma_idx < num_mmas; ++ mma_idx) {
@@ -238,7 +246,7 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
                 asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(mma_idx));
         }
     } else {
-        const uint32_t aiv_idx = get_subblockid();
+        const uint32_t aiv_idx = kMixedAIVs == 1 ? 0 : get_subblockid();
         set_intra_blocks<PIPE_V, kNumScoreStages>(aiv_idx);
         set_flags<PIPE_MTE3, PIPE_V, kNumLogitsStages>();
         set_flags<PIPE_V, PIPE_MTE2, kNumWeightStages>();
@@ -272,7 +280,7 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
                 asc_sync_notify(PIPE_MTE2, PIPE_V, static_cast<event_t>(q_idx));
                 asc_sync_wait(PIPE_MTE2, PIPE_V, static_cast<event_t>(q_idx));
             }
-            const uint32_t gather_sub_idx = aiv_idx ^ ((task.query_begin / kBlockQ) & 1u);
+            const uint32_t gather_sub_idx = aiv_idx ^ ((task.query_begin / kBlockQ) % kMixedAIVs);
             const auto prefetch_kv = [&](__gm__ uint32_t* physical_kv_token_starts, uint32_t num_kv_blocks,
                                          uint32_t gather_sub_idx) __aicore__ {
                 const event_t gather_event = static_cast<event_t>(kGatherEventBase + gather_stage_idx);
@@ -329,7 +337,7 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
                     wait_intra_block(PIPE_MTE3, aiv_idx, 4);
                     copy_ubuf_to_cbuf(
                         l1kv[kv_stage_idx].offset_bytes(gather_sub_idx * kGatherRows * 32).ptr(),
-                        ub_kv_nz[gather_stage_idx].ptr(), false, kDataBytes / 32, kGatherRows, 1, kGatherRows);
+                        ub_kv_nz[gather_stage_idx].ptr(), false, kDataBytes / 32, kGatherRows, 1, kSplitKV - kGatherRows);
                     copy_ubuf_to_cbuf(
                         l1_sf_kv[kv_stage_idx].offset_bytes(gather_sub_idx * kGatherRows * 4).ptr(),
                         sf_nd.ptr(), false, 1, kGatherRows * 4 / 32, 0, 0);
@@ -347,7 +355,7 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
                         if (num_next_blocks) {
                             prefetch_kv(physical_kv_token_starts + next_query_idx * num_max_sparse_blocks,
                                         get_num_kv_split_blocks<kSparseBlockKV>(num_next_blocks, 0),
-                                        aiv_idx ^ ((next_query_idx / kBlockQ) & 1u));
+                                        aiv_idx ^ ((next_query_idx / kBlockQ) % kMixedAIVs));
                             kv_prefetched = true;
                         }
                     }

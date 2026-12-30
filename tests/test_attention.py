@@ -685,7 +685,8 @@ def make_random_paged_mqa_kv(num_pages, page_kv, head_dim, use_fp4):
 def run_sparse_mqa_logits_case(num_heads, use_fp4, is_paged, num_q_tokens, avg_kv_len,
                                sparse_block_kv, num_max_sparse_blocks, skip_prof,
                                num_repeats=2, page_kv=64, request_sizes=None, overlap=0.8,
-                               compile_only=False, check_snapshot=False, use_unaligned_ks=False, weights_padding=0):
+                               compile_only=False, check_snapshot=False, use_unaligned_ks=False, weights_padding=0,
+                               collect_sparse=None):
     assert not (is_paged and use_unaligned_ks)
     head_dim = 128
     rng = random.Random(num_q_tokens * 1000000 + avg_kv_len + sparse_block_kv)
@@ -863,6 +864,20 @@ def run_sparse_mqa_logits_case(num_heads, use_fp4, is_paged, num_q_tokens, avg_k
             assert diff < 0.001, f'sparse MQA logits mismatch: {diff=:.5f}'
     for _ in range(num_repeats):
         assert torch.equal(run_sparse()[valid_mask], sparse_valid), 'sparse MQA logits self-consistency mismatch'
+
+    if collect_sparse is not None:
+        def prepare():
+            if is_paged:
+                return deep_gemm.get_paged_sparse_mqa_logits_metadata(
+                    context_lens_tensor, block_table, indices, page_kv, sparse_indices, q.dtype, sparse_block_kv)
+            return deep_gemm.get_sparse_mqa_logits_metadata(
+                starts, ends, num_kv_tokens, sparse_indices, q.dtype, sparse_block_kv)
+
+        def first():
+            return deep_gemm.fp8_fp4_paged_sparse_mqa_logits(**(sparse_kwargs | dict(metadata=prepare())))
+
+        collect_sparse(first if is_paged else prepare, run_sparse, sparse_kernel_name,
+                       calc_diff(sparse_valid, full_valid), sparse_valid.numel())
 
     fmt = 'mxfp4' if use_fp4 else 'mxfp8'
     tag = (f'Fmt={fmt:5}, H={num_heads:2}, {case}, KV={avg_kv_len:7}, '

@@ -38,9 +38,9 @@ __simt_vf__ __launch_bounds__(32) inline void plan_range(
                 request_start = max(request_start, previous);
         }
         request_begin = asc_shfl(request_start, 31);
-        if (is_valid_query && (query_idx - request_start) % kBlockQ == 0) {
+        if (is_valid_query && (query_idx - request_start) % kActiveBlockQ == 0) {
             uint32_t num_q_block_queries = 1;
-            while (num_q_block_queries < kBlockQ && query_idx + num_q_block_queries < num_q_tokens && request_indices[query_idx + num_q_block_queries] == request_indices[query_idx])
+            while (num_q_block_queries < kActiveBlockQ && query_idx + num_q_block_queries < num_q_tokens && request_indices[query_idx + num_q_block_queries] == request_indices[query_idx])
                 ++ num_q_block_queries;
             uint32_t num_blocks[kBlockQ], num_total_blocks = 0, num_max_blocks = 0;
             #pragma unroll
@@ -220,7 +220,7 @@ __simt_callee__ __aicore__ inline void emit_bucket_kv_splits(
             ub_header->kv_split_end = kv_split_cursor + num_kv_splits;
         for (uint32_t kv_split_idx = threadIdx.x; kv_split_idx < num_kv_splits; kv_split_idx += kNumThreads) {
             const uint32_t block_begin = kv_split_idx * kBlocksPerSplitKV, num_valid_blocks = min(kBlocksPerSplitKV, num_blocks - block_begin);
-            auto kv_split = reinterpret_cast<__gm__ SplitKV*>(reinterpret_cast<__gm__ SplitKVRange*>(kv_splits) + 2 * kNumAICores) + kv_split_cursor + kv_split_idx;
+            auto kv_split = reinterpret_cast<__gm__ SplitKV*>(reinterpret_cast<__gm__ SplitKVRange*>(kv_splits) + kMixedAIVs * kNumAICores) + kv_split_cursor + kv_split_idx;
             kv_split->compact_page_idx = (physical_begin + block_begin) / kBlocksPerPage;
             kv_split->control = 1u | (num_valid_blocks << SplitKV::kNumBlocksShift) | (1u << SplitKV::kNumQBlockQueriesShift) |
                 (kv_split_idx == 0 ? SplitKV::kQBlockBegin : 0u) | (kv_split_idx + 1 == num_kv_splits ? SplitKV::kQBlockEnd : 0u);
@@ -275,7 +275,7 @@ __simt_callee__ __aicore__ inline void emit_bucket_kv_splits(
         // Shared KV splits first, then interleave AIV0-only and AIV1-only KV splits.
         const uint32_t local_kv_split_idx = kv_split_begin + kv_split_idx;  // Within the shared or single-AIV list.
         const uint32_t q_block_kv_split_idx = num_query_pairs == 2 ? local_kv_split_idx : num_shared_kv_splits + local_kv_split_idx + min(local_kv_split_idx + kv_split_aiv_idx, num_peer_kv_splits);
-        auto kv_split = reinterpret_cast<__gm__ SplitKV*>(reinterpret_cast<__gm__ SplitKVRange*>(kv_splits) + 2 * kNumAICores) + kv_split_cursor + q_block_kv_split_idx;
+        auto kv_split = reinterpret_cast<__gm__ SplitKV*>(reinterpret_cast<__gm__ SplitKVRange*>(kv_splits) + kMixedAIVs * kNumAICores) + kv_split_cursor + q_block_kv_split_idx;
         kv_split->compact_page_idx = physical_begin / kBlocksPerPage + (bucket_base + block_begin) / kBlocksPerPage;
         kv_split->control = bucket_idx | (num_valid_blocks << SplitKV::kNumBlocksShift) | (num_q_block_queries << SplitKV::kNumQBlockQueriesShift) |
             (q_block_kv_split_idx == 0 ? SplitKV::kQBlockBegin : 0u) | (q_block_kv_split_idx + 1 == num_q_block_kv_splits ? SplitKV::kQBlockEnd : 0u);
@@ -366,11 +366,11 @@ struct PrepareCursor {
 // Locate the original prepare segment containing this AIV's target cost; scan its QBlock stats next.
 template <uint32_t kNumAICores>
 __simt_vf__ __launch_bounds__(32) inline void find_prepare_range(__ubuf__ volatile uint64_t* ub_range_costs, uint32_t aiv_idx) {
-    const uint32_t lane_idx = threadIdx.x, core_idx = aiv_idx / 2;
+    const uint32_t lane_idx = threadIdx.x, core_idx = aiv_idx / kMixedAIVs;
     uint64_t lane_costs[2], cost_prefixes[2];
     #pragma unroll
     for (uint32_t batch_idx = 0; batch_idx < 2; ++ batch_idx) {
-        lane_costs[batch_idx] = lane_idx + batch_idx * 32 < 2 * kNumAICores ? ub_range_costs[lane_idx + batch_idx * 32] : 0;
+        lane_costs[batch_idx] = lane_idx + batch_idx * 32 < kMixedAIVs * kNumAICores ? ub_range_costs[lane_idx + batch_idx * 32] : 0;
         cost_prefixes[batch_idx] = warp_prefix_sum(lane_costs[batch_idx], lane_idx);
     }
     cost_prefixes[1] += asc_shfl(cost_prefixes[0], 31);
@@ -381,7 +381,7 @@ __simt_vf__ __launch_bounds__(32) inline void find_prepare_range(__ubuf__ volati
         ub_cursor->total_cost = total_cost;
         if (search_cost >= total_cost) {
             ub_cursor->cost_prefix = total_cost;
-            ub_cursor->prepare_idx = 2 * kNumAICores;
+            ub_cursor->prepare_idx = kMixedAIVs * kNumAICores;
         }
     }
     #pragma unroll
@@ -400,23 +400,23 @@ __aicore__ inline uint32_t align_q_block_begin(__gm__ uint32_t* request_indices,
     uint32_t request_begin = query_idx;
     while (request_begin && request_indices[request_begin - 1] == request_idx)
         -- request_begin;
-    while (query_idx < num_q_tokens && request_indices[query_idx] == request_idx && (query_idx - request_begin) % kBlockQ)
+    while (query_idx < num_q_tokens && request_indices[query_idx] == request_idx && (query_idx - request_begin) % kActiveBlockQ)
         ++ query_idx;
     return query_idx;
 }
 
-// Keep the main core interval; balance its two prepare AIVs by selected block count.
+// Keep the main core interval; balance its prepare AIVs by selected block count.
 template <uint32_t kCapacity, uint32_t kSparseBlockKV, uint32_t kPageKV, uint32_t kSplitKV, uint32_t kNumAICores>
 __aicore__ inline void build_aiv_interval(
     __ubuf__ uint32_t* ub_workspace, __ubuf__ LocalHeader* ub_header, __gm__ QBlockStats* q_block_stats, __gm__ uint64_t* range_costs,
     __gm__ uint32_t* request_indices, __gm__ int32_t* sparse_indices, __gm__ int32_t* block_table, uint64_t block_table_stride, __gm__ uint32_t* physical_kv_token_starts,
     __gm__ uint16_t* mapping, __gm__ uint32_t* kv_splits, uint32_t num_q_tokens, uint32_t aiv_idx
 ) {
-    const uint32_t core_idx = aiv_idx / 2, aiv_idx_in_core = aiv_idx % 2;
+    const uint32_t core_idx = aiv_idx / kMixedAIVs, aiv_idx_in_core = aiv_idx % kMixedAIVs;
     constexpr uint32_t kRowCapacity = kMaxOutputTokens / kSparseBlockKV;
     asc_dcci_entire_out();
-    copy_gm_to_ub(ub_ptr<uint32_t>(1, 4 * kNumAICores, reinterpret_cast<uintptr_t>(ub_workspace)), reinterpret_cast<__gm__ uint32_t*>(range_costs),
-                  1, 16 * kNumAICores, 16 * kNumAICores, 16 * kNumAICores);
+    copy_gm_to_ub(ub_ptr<uint32_t>(1, 2 * kMixedAIVs * kNumAICores, reinterpret_cast<uintptr_t>(ub_workspace)), reinterpret_cast<__gm__ uint32_t*>(range_costs),
+                  1, 8 * kMixedAIVs * kNumAICores, 8 * kMixedAIVs * kNumAICores, 8 * kMixedAIVs * kNumAICores);
     asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
     asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
     asc_vf_call<find_prepare_range<kNumAICores>>(cce::dim3(32), reinterpret_cast<__ubuf__ uint64_t*>(ub_workspace), aiv_idx);
@@ -429,8 +429,8 @@ __aicore__ inline void build_aiv_interval(
     const uint64_t cost_end = (total_cost * (core_idx + 1) + kNumAICores - 1) / kNumAICores;
     uint64_t cost_prefix = ub_cursor->cost_prefix;
     uint32_t query_begin = num_q_tokens;
-    if (ub_cursor->prepare_idx < 2 * kNumAICores) {
-        const uint32_t query_start = (static_cast<uint64_t>(ub_cursor->prepare_idx) * num_q_tokens + 2 * kNumAICores - 1) / (2 * kNumAICores);
+    if (ub_cursor->prepare_idx < kMixedAIVs * kNumAICores) {
+        const uint32_t query_start = (static_cast<uint64_t>(ub_cursor->prepare_idx) * num_q_tokens + kMixedAIVs * kNumAICores - 1) / (kMixedAIVs * kNumAICores);
         query_begin = align_q_block_begin(request_indices, query_start, num_q_tokens);
     }
     // Estimate selected blocks in this core interval; exact main rank cuts stay unchanged.
@@ -465,7 +465,7 @@ __aicore__ inline void build_aiv_interval(
         auto stats = q_block_stats + query_idx;
         const uint32_t num_q_block_queries = stats->num_q_block_queries, cost = stats->cost;
         const uint64_t num_blocks_in_q_block = count_selected_blocks(stats, cost_prefix);
-        const bool is_second_aiv = 2 * block_prefix + num_blocks_in_q_block >= num_core_blocks;
+        const bool is_second_aiv = kMixedAIVs == 2 && 2 * block_prefix + num_blocks_in_q_block >= num_core_blocks;
         block_prefix += num_blocks_in_q_block;
         if (!aiv_idx_in_core && is_second_aiv)
             break;
@@ -532,7 +532,7 @@ __global__ __mix__(0, 1) void paged_sparse_mqa_prepare_impl(
     static_assert((24 * kRowCapacity + 256) * sizeof(uint32_t) + sizeof(LocalHeader) + 1024 <= kSparseUBBytes);
     __ubuf__ uint32_t ub_workspace[24 * kRowCapacity + 256], ub_header_storage[sizeof(LocalHeader) / sizeof(uint32_t)];
     auto ub_header = reinterpret_cast<__ubuf__ LocalHeader*>(ub_header_storage);
-    const uint32_t aiv_idx = asc_get_block_idx();
+    const uint32_t aiv_idx = block_idx;
     const uint32_t first = (aiv_idx * num_q_tokens + kNumAIVs - 1) / kNumAIVs;
     const uint32_t end = ((aiv_idx + 1) * num_q_tokens + kNumAIVs - 1) / kNumAIVs;
     const uint32_t query_begin = first < end ? align_q_block_begin(indices, first, num_q_tokens) : first;
@@ -541,7 +541,7 @@ __global__ __mix__(0, 1) void paged_sparse_mqa_prepare_impl(
         range_costs + aiv_idx, query_begin, end, static_cast<uint32_t>(num_q_tokens), ub_header);
     asc_sync_inter_arrive(PIPE_V, 0);
     asc_sync_inter_wait(PIPE_S, 0);
-    build_aiv_interval<kNumMaxSparseBlocks, kSparseBlockKV, kPageKV, kSplitKV, kNumAIVs / 2>(
+    build_aiv_interval<kNumMaxSparseBlocks, kSparseBlockKV, kPageKV, kSplitKV, kNumAIVs / kMixedAIVs>(
         ub_workspace, ub_header, q_block_stats, range_costs, indices, sparse_kv_block_indices, block_table, block_table_stride, physical_kv_token_starts,
         mapping, dst_kv_splits, static_cast<uint32_t>(num_q_tokens), aiv_idx);
 }

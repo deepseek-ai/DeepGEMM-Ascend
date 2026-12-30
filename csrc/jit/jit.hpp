@@ -39,6 +39,10 @@ public:
         return num_sms == 0 ? jit->device.get_num_sms() : num_sms;
     }
 
+    bool is_960dt() const { return get_npu_arch() == 9201; }
+
+    int mixed_aivs() const { return is_960dt() ? 1 : 2; }
+
     void set_num_sms(const int& n) {
         DJ_HOST_ASSERT(n > 0 and n <= jit->device.get_num_sms());
         num_sms = n;

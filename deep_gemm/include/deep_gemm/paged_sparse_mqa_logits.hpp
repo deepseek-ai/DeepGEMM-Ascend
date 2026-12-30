@@ -145,7 +145,7 @@ __aicore__ inline void paged_sparse_mqa_publish_kv(
 }
 
 template <bool kFirst, bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint64_t kPageStride, uint32_t kPageKV>
-__global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
+__global__ DG_MIXED_KERNEL void paged_sparse_mqa_logits_impl(
     uint32_t weights_stride, uint32_t logits_stride,
     __gm__ uint8_t* q, __gm__ int16_t* sf_q, __gm__ uint8_t* raw_kv,
     __gm__ uint8_t* compact, __gm__ bfloat16_t* weights, __gm__ bfloat16_t* logits,
@@ -188,10 +188,13 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
     static_assert(single.offset(4) <= L0ASizeBytes && l0c.offset(2) <= L0CSizeBytes);
     asc_init();
     const auto ranges = reinterpret_cast<__gm__ SplitKVRange*>(kv_splits);
-    const uint32_t first_begin = ranges[2 * block_idx].begin, second_begin = ranges[2 * block_idx + 1].begin;
-    const uint32_t num_first_kv_splits = ranges[2 * block_idx].end - first_begin;
-    const uint64_t num_kv_splits = num_first_kv_splits + static_cast<uint64_t>(ranges[2 * block_idx + 1].end - second_begin);
-    const auto kv_split_records = reinterpret_cast<__gm__ SplitKV*>(ranges + 2 * get_block_num());
+    const auto core_ranges = ranges + kMixedAIVs * block_idx;
+    const uint32_t first_begin = core_ranges[0].begin;
+    const uint32_t num_first_kv_splits = core_ranges[0].end - first_begin;
+    const uint32_t second_begin = kMixedAIVs == 2 ? core_ranges[1].begin : 0;
+    const uint64_t num_kv_splits = static_cast<uint64_t>(num_first_kv_splits) +
+        (kMixedAIVs == 2 ? core_ranges[1].end - second_begin : 0);
+    const auto kv_split_records = reinterpret_cast<__gm__ SplitKV*>(ranges + kMixedAIVs * block_num);
     const auto get_kv_split = [&](uint64_t kv_split_idx) __aicore__ {
         return kv_split_records + (kv_split_idx < num_first_kv_splits ? first_begin + kv_split_idx : second_begin + kv_split_idx - num_first_kv_splits);
     };
@@ -202,7 +205,7 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
             set_flags<PIPE_MTE1, PIPE_MTE2, kNumKVStages, 2>();
         if constexpr (kFirst)
             for (uint32_t stage = 0; stage < kNumKVStages; ++ stage)
-                set_intra_block(PIPE_MTE1, (stage ^ 1u) & 1u, kNumScoreStages + stage);
+                set_intra_block(PIPE_MTE1, (stage ^ 1u) % kMixedAIVs, kNumScoreStages + stage);
         uint32_t l0c_stage_idx = 0, l0b_stage_idx = 0, kv_stage_idx = 0;
         uint32_t owner_stages[2] = {};
         uint32_t query_stage = 0;
@@ -261,7 +264,7 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
         prefetch_data(0);
         for (uint64_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++ kv_split_idx) {
             const auto kv_split = get_kv_split(kv_split_idx);
-            for (uint32_t pair_idx = 0; pair_idx < 2; ++ pair_idx) {
+            for (uint32_t pair_idx = 0; pair_idx < kMixedAIVs; ++ pair_idx) {
                 const uint32_t query_mask = SplitKV::query_mask(kv_split->control, pair_idx);
                 if (!query_mask)
                     continue;
@@ -310,7 +313,7 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                 if (load_kv) {
                     const auto input_event = static_cast<event_t>(2 + kv_stage_idx);
                     if constexpr (kFirst) {
-                        wait_intra_block(PIPE_MTE1, (kv_stage_idx ^ 1u) & 1u, kNumScoreStages + kv_stage_idx);
+                        wait_intra_block(PIPE_MTE1, (kv_stage_idx ^ 1u) % kMixedAIVs, kNumScoreStages + kv_stage_idx);
                     } else {
                         asc_sync_wait(PIPE_MTE2, PIPE_MTE1, input_event);
                         prefetch_data(kv_split_idx + 1);
@@ -319,7 +322,7 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                     if constexpr (kFirst) {
                         copy_l1_to_l0b(rhs, l1kv[kv_stage_idx], 0, 0);
                         copy_l1_to_l0b_mx(rhs, l1_sf_kv[kv_stage_idx], 0, 0, kHeadDim);
-                        set_intra_block(PIPE_MTE1, (kv_stage_idx ^ 1u) & 1u, kNumScoreStages + kv_stage_idx);
+                        set_intra_block(PIPE_MTE1, (kv_stage_idx ^ 1u) % kMixedAIVs, kNumScoreStages + kv_stage_idx);
                     } else {
                         const auto record = get_kv_split(kv_split_idx);
                         const uint32_t n = aligned(SplitKV::num_blocks(record->control) * kSparseBlockKV, kCompactPageTokens);
@@ -358,9 +361,9 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
         if constexpr (!kFirst)
             wait_flags<PIPE_MTE1, PIPE_MTE2, 2>();
         set_intra_block(PIPE_FIX, 0, kFinishFlag);
-        set_intra_block(PIPE_FIX, 1, kFinishFlag);
+        if constexpr (kMixedAIVs == 2) set_intra_block(PIPE_FIX, 1, kFinishFlag);
     } else {
-        const uint32_t aiv_idx = asc_get_sub_block_id();
+        const uint32_t aiv_idx = kMixedAIVs == 1 ? 0 : asc_get_sub_block_id();
         uint32_t owner_stage = 0, q_block_stage = 0;
         const auto get_num_owned_queries = [](uint32_t num_q_block_queries, uint32_t aiv_idx) __aicore__ {
             return num_q_block_queries > aiv_idx * 2 ? min(2u, num_q_block_queries - aiv_idx * 2) : 0;
@@ -368,7 +371,7 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
         const auto prefetch_kv = [&](uint64_t kv_split_idx, uint32_t chunk_begin = 0, uint32_t chunk_end = 2) __aicore__ {
             if constexpr (kFirst) {
                 const uint32_t stage = kv_split_idx % kNumKVStages;
-                if (kv_split_idx >= num_kv_splits || aiv_idx != ((stage ^ 1u) & 1u))
+                if (kv_split_idx >= num_kv_splits || aiv_idx != ((stage ^ 1u) % kMixedAIVs))
                     return;
                 const auto record = get_kv_split(kv_split_idx);
                 paged_sparse_mqa_prefetch_kv<kSplitKV, kPageStride, kPageKV, kIsFP4, kSparseBlockKV>(
@@ -379,7 +382,7 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
         const auto publish_kv = [&](uint64_t kv_split_idx) __aicore__ {
             if constexpr (kFirst) {
                 const uint32_t stage = kv_split_idx % kNumKVStages;
-                if (kv_split_idx >= num_kv_splits || aiv_idx != ((stage ^ 1u) & 1u))
+                if (kv_split_idx >= num_kv_splits || aiv_idx != ((stage ^ 1u) % kMixedAIVs))
                     return;
                 const auto record = get_kv_split(kv_split_idx);
                 const uint32_t n = aligned(SplitKV::num_blocks(record->control) * kSparseBlockKV, kCompactPageTokens);
@@ -427,7 +430,7 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
         set_intra_blocks<PIPE_V, kNumScoreStages>(aiv_idx);
         for (uint64_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++ kv_split_idx) {
             const auto kv_split = get_kv_split(kv_split_idx);
-            for (uint32_t pair_idx = 0; pair_idx < 2; ++ pair_idx) {
+            for (uint32_t pair_idx = 0; pair_idx < kMixedAIVs; ++ pair_idx) {
                 const uint32_t query_mask = SplitKV::query_mask(kv_split->control, pair_idx);
                 if (!query_mask)
                     continue;

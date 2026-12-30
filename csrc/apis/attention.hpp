@@ -107,7 +107,7 @@ static torch::Tensor get_paged_sparse_mqa_logits_metadata(
     const auto options = sparse_kv_block_indices.options().dtype(torch::kByte);
     auto metadata = torch::empty({static_cast<int64_t>(layout.size_bytes)}, options);
     const uint64_t range_costs_offset = align(num_q_tokens * sizeof(QBlockStats), kMetadataAlignmentBytes);
-    auto scratch = torch::empty({static_cast<int64_t>(range_costs_offset + align(2 * num_ai_cores * sizeof(uint64_t), kMetadataAlignmentBytes))}, options);
+    auto scratch = torch::empty({static_cast<int64_t>(range_costs_offset + align(layout.num_ranges * sizeof(uint64_t), kMetadataAlignmentBytes))}, options);
     // Scratch is allocated and consumed on the current stream; only metadata survives prepare.
     launch_paged_sparse_mqa_metadata(layout, sparse_kv_block_indices.data_ptr(), context_lens.data_ptr(),
         indices.data_ptr(), block_table.data_ptr(), runtime->get_dry_run() ? nullptr : metadata.data_ptr<uint8_t>(), scratch.data_ptr(),
