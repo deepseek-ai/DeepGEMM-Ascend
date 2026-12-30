@@ -18,7 +18,8 @@ static void v41f_qkv_lora(
     // Validate device placement and problem dimensions
     constexpr uint32_t kHidden = 5120, kQLoraDim = 1280, kKVLatentDim = 512, kRopeDim = 64, kQKVDim = kQLoraDim + kKVLatentDim;
     constexpr uint32_t kKVCacheSlotBytes = kKVLatentDim + kKVLatentDim / MX_SF_DIVISOR * sizeof(uint16_t);
-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
+    const auto cores = runtime->get_num_sms();
+    DJ_HOST_ASSERT(cores == 28 || cores == 32);
     const int64_t m = x.first.size(0), n = q_b_weight.first.size(0);
     DJ_HOST_ASSERT(m > 0 and m < 65536);
     DJ_HOST_ASSERT(n == 32768 or n == 36864);
@@ -61,9 +62,9 @@ static void v41f_qkv_lora(
 
 using namespace deep_gemm::experimental;
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&v41f_qkv_lora_kernel<{}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&v41f_qkv_lora_kernel<{}, {}, {}, {}>);
 }}
-)", n, block_m, m <= block_m);
+)", n, block_m, m <= block_m, cores);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("v41f_qkv_lora", code);
         return;
@@ -72,7 +73,7 @@ static void __instantiate() {{
     const auto qkv = torch::empty({m, kQKVDim}, q.options());
     const auto qa = torch::empty({m, kQLoraDim}, x.first.options());
     const auto qa_sf = torch::empty({m, kQLoraDim / MX_SF_DIVISOR}, x.second.options());
-    launch_replicated(kernel, {.num_blocks = kNumAICores}, QKVLoRAArgs{
+    launch_replicated(kernel, {.num_blocks = static_cast<uint32_t>(cores)}, QKVLoRAArgs{
         .x = x.first.data_ptr(), .x_sf = x.second.data_ptr(),
         .wa = qkv_weight.first.data_ptr(), .wa_sf = qkv_weight.second.data_ptr(),
         .qkv = qkv.data_ptr(), .wb = q_b_weight.first.data_ptr(),
