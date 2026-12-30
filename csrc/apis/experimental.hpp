@@ -15,6 +15,7 @@ static void register_apis(pybind11::module_& m) {
                   pybind11::arg("slots"), pybind11::arg("q"), pybind11::arg("cache"), pybind11::arg("eps"));
     submodule.def("v41f_wv_o_proj", &v41f_wv_o_proj, pybind11::arg("x"), pybind11::arg("wv_weight"),
                   pybind11::arg("o_weight"), pybind11::arg("y"));
+    submodule.attr("_qkv_lora_supported_ai_cores") = pybind11::make_tuple(28, 32);
 }
 
 } // namespace deep_gemm::experimental
