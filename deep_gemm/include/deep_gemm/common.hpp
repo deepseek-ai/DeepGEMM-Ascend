@@ -41,7 +41,20 @@
 #define DG_IS_AIV ASCEND_IS_AIV
 #endif
 
+// Only kernels with a single-vector schedule may use this annotation.
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+#define DG_MIXED_KERNEL __mix__(1, 1)
+#else
+#define DG_MIXED_KERNEL __mix__(1, 2)
+#endif
+
 namespace deep_gemm {
+
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+inline constexpr uint32_t kMixedAIVs = 1;
+#else
+inline constexpr uint32_t kMixedAIVs = 2;
+#endif
 
 #ifdef __CCE__
 template <typename T1, typename T2>

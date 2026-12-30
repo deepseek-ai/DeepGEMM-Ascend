@@ -329,10 +329,9 @@ __global__ __mix__(0, 1) void sparse_mqa_logits_metadata(
     const uint32_t row_stride = (capacity + 63u) / 64u * 64u;
     const uint32_t q_token_begin = static_cast<uint64_t>(num_q_tokens) * block_idx / kNumMetadataCores;
     const uint32_t q_token_end = static_cast<uint64_t>(num_q_tokens) * (block_idx + 1) / kNumMetadataCores;
-    const uint32_t q_block_begin = (q_token_begin + kBlockQ - 1) / kBlockQ * kBlockQ;
-    for (uint32_t query_begin = q_block_begin; query_begin < q_token_end; query_begin += kBlockQ) {
-        const uint32_t num_remaining_queries = num_q_tokens - query_begin;
-        const uint32_t num_q_block_queries = num_remaining_queries < kBlockQ ? num_remaining_queries : kBlockQ;
+    const uint32_t q_block_begin = (q_token_begin + kActiveBlockQ - 1) / kActiveBlockQ * kActiveBlockQ;
+    for (uint32_t query_begin = q_block_begin; query_begin < q_token_end; query_begin += kActiveBlockQ) {
+        const uint32_t num_q_block_queries = min(num_q_tokens - query_begin, kActiveBlockQ);
         uint32_t starts[kBlockQ] = {}, ends[kBlockQ] = {};
         const auto indices = sparse_kv_block_indices + static_cast<uint64_t>(query_begin) * capacity;
         bool has_input = false;

@@ -1,9 +1,10 @@
 #pragma once
 
 #include <c_api/asc_simd.h>
+#include <deep_gemm/common.hpp>
 
 template <uint32_t marker = 0>
-__global__ __mix__(1, 2) void sleep_impl(int64_t sleep_cycles) {
+__global__ DG_MIXED_KERNEL void sleep_impl(int64_t sleep_cycles) {
     asc_init();
 
     auto start = asc_get_system_cycle();

@@ -77,7 +77,11 @@ __simd_callee__ inline void sparse_mqa_logits_reduce(
     vector_uint16_t one, block_bits;
     if constexpr (!kMappedOutput) {
         asc_duplicate_scalar(one, static_cast<uint16_t>(1));
+#if __NPU_ARCH__ == 9201
+        asc_shiftleft(block_bits, one, reinterpret_cast<vector_uint16_t&>(block_lane), all);
+#else
         asc_shiftleft(block_bits, one, block_lane, all);
+#endif
     }
     constexpr uint32_t kDataBytes = layout::sparse_mqa_logits::kHeadDim / (kIsFP4 ? 2 : 1);
     constexpr uint32_t kDataWords = kDataBytes / sizeof(uint32_t);

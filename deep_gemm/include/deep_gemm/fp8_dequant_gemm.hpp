@@ -110,7 +110,7 @@ template <
     bool kDirectStore = false, bool kDualAIVDequant = false,
     bool kSingleMBlock = false
 >
-__global__ __mix__(1, 2) void fp8_dequant_gemm_impl(
+__global__ DG_MIXED_KERNEL void fp8_dequant_gemm_impl(
     gm_ptr<float8_e4m3_t, kMajorA> gm_a,
     gm_ptr<float4_e2m1x2_t, kMajorB> gm_b,
     __gm__ int16_t* gmem_sfa,
@@ -122,6 +122,7 @@ __global__ __mix__(1, 2) void fp8_dequant_gemm_impl(
 ) {
     asc_init();
     static_assert(!kSingleMBlock || (kGemmType == GemmType::Normal && kDualAIVDequant));
+    static_assert(kMixedAIVs == 2 || (kDirectStore && !kDualAIVDequant));
 
     if constexpr (kDirectStore) {
         static_assert(!kWithAccumulation || std::is_same_v<cd_dtype_t, float>);
@@ -360,7 +361,7 @@ __global__ __mix__(1, 2) void fp8_dequant_gemm_impl(
             last_sfb = sfb.addr;
         }
     } else {
-        if (kDualAIVDequant || asc_get_sub_block_id() == kDequantAIVId) {
+        if (kMixedAIVs == 1 || kDualAIVDequant || asc_get_sub_block_id() == kDequantAIVId) {
             const uint32_t dequant_aiv_idx = kDualAIVDequant ? asc_get_sub_block_id() : kDequantAIVId;
             vf_build_lut(ub_lut.ptr());
             set_flags<PIPE_MTE3, PIPE_MTE2, kNumUbStages>();

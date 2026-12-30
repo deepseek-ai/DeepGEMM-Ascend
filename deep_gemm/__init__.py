@@ -161,7 +161,9 @@ from .locality_domain import (
     destroy_localizer,
 )
 
-# TileLang kernel implementations
-from .tilelang_ops import tf32_hc_prenorm_gemm
+# JIT GEMM and MQA do not require the TileLang HC kernel.
+def tf32_hc_prenorm_gemm(*args, **kwargs):
+    from .tilelang_ops import tf32_hc_prenorm_gemm as impl
+    return impl(*args, **kwargs)
 
 _C.init(__version__, get_library_root_path())

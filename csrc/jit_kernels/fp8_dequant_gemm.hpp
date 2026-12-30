@@ -23,6 +23,9 @@ namespace deep_gemm {
 // One or two AIVs decode B; DirectStore lets the AIC write D.
 static void launch_fp8_dequant_gemm(const GemmDesc& desc) {
     auto config = select_gemm_config(desc);
+    // The only AIV owns dequantization; there is no separate epilogue consumer.
+    DJ_HOST_ASSERT(!runtime->is_960dt() || (config.direct_store && !config.dual_aiv_dequant),
+                   "960DT MXFP8 x MXFP4 requires aligned normal GEMM with direct store and no vector epilogue");
     DJ_HOST_ASSERT(config.block_k <= 512);
     GemmArgs args{.desc = desc, .config = config};
     const auto& c = args.config;

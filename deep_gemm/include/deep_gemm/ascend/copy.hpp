@@ -283,7 +283,10 @@ __aicore__ inline void copy_l0c_to_ub(
     } else {
         asc_set_l0c2gm_nz2nd(1, 0, 0);
     }
-    asc_copy_l0c2ub(dst.ptr(), src.ptr(), n_elems, m_elems, dst.shape_n, src.shape_m, dst_subblock_id, dual_dst_ctrl,
+    asc_copy_l0c2ub(dst.ptr(), src.ptr(), n_elems, m_elems, dst.shape_n, src.shape_m,
+#if __NPU_ARCH__ != 9201
+                    dst_subblock_id, dual_dst_ctrl,
+#endif
                     unit_flag, quant_mode, relu ? asc_relu_pre_mode::NORMAL : asc_relu_pre_mode::NONE, false,
                     !transpose_out, transpose_out, false);
 }

@@ -8,6 +8,8 @@ namespace deep_gemm::layout::sparse_mqa {
 inline constexpr uint32_t kNumMaxHeads = 32;
 inline constexpr uint32_t kHeadDim = 128;
 inline constexpr uint32_t kBlockQ = 4;
+// Keep the four-slot metadata ABI, but only issue one query pair per AIV.
+inline constexpr uint32_t kActiveBlockQ = 2 * kMixedAIVs;
 inline constexpr uint64_t kMetadataAlignmentBytes = 512;
 inline constexpr uint32_t kSparseSFBytes = kHeadDim / MX_SF_DIVISOR * sizeof(int16_t);
 inline constexpr uint32_t kSparseUBBytes = 216 * 1024;  // Usable sparse-kernel UB budget.
@@ -90,7 +92,7 @@ struct QBlockStats {
 
 static_assert(sizeof(QBlockStats) == 4 * sizeof(uint32_t));
 
-// Each AIV writes its final descriptor range; a core consumes its two ranges in order.
+// Each prepare AIV writes one range; its mixed core consumes these in order.
 struct SplitKVRange {
     uint32_t begin, end;
 };

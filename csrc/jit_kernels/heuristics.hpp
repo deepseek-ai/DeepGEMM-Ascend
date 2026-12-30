@@ -549,7 +549,8 @@ static bool can_direct_store(const GemmDesc& d, const GemmDtype& dtype, const Ge
            (!d.acc || d.cd_dtype == at::kFloat) && d.m % align_m == 0 && d.n % align_n == 0 &&
            reinterpret_cast<uintptr_t>(d.d_ptr) % hw.ub_bank_bytes == 0 &&
            stride_d * dtype.epilogue_elem_bits / 8 % hw.ub_bank_bytes == 0 &&
-           (int64_t(ceil_div(d.m, c.block_m)) * ceil_div(d.n, c.block_n) <= d.num_cores ||
+           ((dtype.dequant_b && runtime->is_960dt()) ||
+            int64_t(ceil_div(d.m, c.block_m)) * ceil_div(d.n, c.block_n) <= d.num_cores ||
             (d.m <= c.block_m && c.mad_n * dtype.epilogue_elem_bits / 8 % hw.l2_sector_bytes == 0));
 }
 
@@ -560,7 +561,8 @@ static GemmConfig refine_gemm_pipeline(const GemmDesc& d, const GemmDtype& dtype
     if (can_direct_store(d, dtype, config)) {
         auto direct = config;
         direct.direct_store = true;
-        if (get_gemm_output_cost(d, dtype, direct) <= get_gemm_output_cost(d, dtype, config)) config = direct;
+        if ((dtype.dequant_b && runtime->is_960dt()) ||
+            get_gemm_output_cost(d, dtype, direct) <= get_gemm_output_cost(d, dtype, config)) config = direct;
     }
     const int compiled_k = get_compiled_dim(d.k, 'k', d.compiled_dims);
     const int resident_k = is_k_grouped(d.gemm_type) ? d.expected_k : d.k;
@@ -585,7 +587,7 @@ static GemmConfig refine_gemm_pipeline(const GemmDesc& d, const GemmDtype& dtype
         if (get_gemm_refinement_cost(d, dtype, resident) <= get_gemm_refinement_cost(d, dtype, config)) config = resident;
     }
     // Dual decode shares UB->L1 bandwidth but halves the serialized LUT/NZ work.
-    if (dtype.dequant_b && config.direct_store) {
+    if (dtype.dequant_b && config.direct_store && !runtime->is_960dt()) {
         auto dual = config;
         dual.dual_aiv_dequant = true;
         if (get_gemm_refinement_cost(d, dtype, dual) < get_gemm_refinement_cost(d, dtype, config)) config = dual;
@@ -748,7 +750,7 @@ static GemmConfig select_gemm_config(const GemmDesc& d) {
     }
 
     // Admit multiwave dual decoding after final tiling.
-    if (dtype.dequant_b && config.direct_store && !config.dual_aiv_dequant && d.gemm_type == GemmType::Normal &&
+    if (dtype.dequant_b && config.direct_store && !runtime->is_960dt() && !config.dual_aiv_dequant && d.gemm_type == GemmType::Normal &&
         num_m_blocks == 1 && num_waves > 1 && !d.acc && config.block_m == config.mad_m &&
         2 * config.block_m * hw.fp4_decode_bytes_per_cycle <= hw.get_mad_flops_per_cycle(dtype.elem_bits) &&
         d.n * dtype.epilogue_elem_bits / 8 % hw.l2_sector_bytes == 0 &&

@@ -12,20 +12,21 @@ namespace deep_gemm {
 
 // Byte offsets for the persistent mapping, KV split plan, physical blocks and compact KV.
 struct PagedSparseMQALayout {
-    uint32_t num_q_tokens, num_max_sparse_blocks, sparse_block_kv, page_kv, num_ai_cores;
+    uint32_t num_q_tokens, num_max_sparse_blocks, sparse_block_kv, page_kv, num_ai_cores, num_ranges;
     bool is_fp4;
     uint64_t kv_splits_offset;
     uint64_t physical_blocks_offset, compact_offset;
     uint64_t size_bytes;
 
     PagedSparseMQALayout(uint32_t num_q_tokens, uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv,
-                         uint32_t page_kv, uint32_t num_ai_cores, bool is_fp4):
+                         uint32_t page_kv, uint32_t requested_cores, bool is_fp4):
         num_q_tokens(num_q_tokens), num_max_sparse_blocks(num_max_sparse_blocks), sparse_block_kv(sparse_block_kv),
-        page_kv(page_kv), num_ai_cores(num_ai_cores), is_fp4(is_fp4) {
+        page_kv(page_kv), num_ai_cores(runtime->is_960dt() ? std::min(32u, requested_cores) : requested_cores),
+        num_ranges(runtime->mixed_aivs() * num_ai_cores), is_fp4(is_fp4) {
         using namespace layout::paged_sparse_mqa_logits;
         DJ_HOST_ASSERT(num_ai_cores >= 1 && num_ai_cores <= 32);
         DJ_HOST_ASSERT(num_max_sparse_blocks > 0 && num_max_sparse_blocks <= kMaxOutputTokens / sparse_block_kv);
-        const uint64_t num_ranges = 2 * num_ai_cores, row_capacity = kMaxOutputTokens / sparse_block_kv;
+        const uint64_t row_capacity = kMaxOutputTokens / sparse_block_kv;
         const uint64_t num_records = num_ranges * ceil_div<uint64_t>(num_q_tokens, num_ranges) *
             get_max_kv_splits_per_q_block(num_max_sparse_blocks, sparse_block_kv, get_split_kv(true, is_fp4)) + num_ai_cores * kNumBuckets;
         DJ_HOST_ASSERT(num_records <= std::numeric_limits<uint32_t>::max() / kSplitKVWords);
@@ -48,7 +49,7 @@ static void launch_paged_sparse_mqa_metadata(
 ) {
     using namespace layout::paged_sparse_mqa_logits;
     // Prepare and pack one balanced range per AI core in a single launch.
-    const uint32_t num_ranges = 2 * layout.num_ai_cores;
+    const uint32_t num_ranges = layout.num_ranges;
     const auto prepare_code = std::format(R"(
 #include <deep_gemm/paged_sparse_mqa_logits_metadata.hpp>
 using namespace deep_gemm::paged_sparse_mqa_logits_metadata;

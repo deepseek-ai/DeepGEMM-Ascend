@@ -64,7 +64,7 @@ static torch::Tensor launch_transform_sf(
         src_block_k = 128;
     }
 
-    const uint32_t num_vector_cores = 2 * static_cast<uint32_t>(runtime->get_num_sms());
+    const uint32_t num_vector_cores = runtime->mixed_aivs() * static_cast<uint32_t>(runtime->get_num_sms());
     const uint64_t input_stride = major == Major::K ? static_cast<uint64_t>(sf.stride(-2)) : static_cast<uint64_t>(sf.stride(-1));
     const uint64_t input_stride_bytes = input_stride * (is_float_input ? sizeof(float) : sizeof(int16_t));
     const auto l2_ctrl_load = deep_jit::get_env("DG_TRANSFORM_SF_LD_CACHE_HINT", input_stride_bytes > 32 ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
